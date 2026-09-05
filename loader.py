@@ -1,13 +1,22 @@
 import os
+from dotenv import load_dotenv
 from collections import Counter
 
 import fitz  # PyMuPDF
 from langchain_core.documents import Document
 from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
 
-DATA_DIR = "./data/classics322"
+from langchain_chroma import Chroma
+from langchain_huggingface import HuggingFaceEmbeddings
+
+load_dotenv()
+
+DATA_DIR = os.getenv("DATA_DIR")
 MAX_CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 300
+
+CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR")
+CHROMA_COLLECTION_NAME = os.getenv("CHROMA_COLLECTION_NAME")
 
 
 def extract_page_spans(page):
@@ -161,6 +170,22 @@ def chunk_documents(documents):
     return final_chunks
 
 
+def build_vectorstore(chunks):
+    """Embed chunks and persist them into a local Chroma vector store.
+    Uses a local sentence-transformers model (no API key / network needed
+    after the first download) so it works offline for the class project.
+    """
+    embedding_function = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+
+    vectorstore = Chroma(
+        collection_name=CHROMA_COLLECTION_NAME,
+        embedding_function=embedding_function,
+        persist_directory=CHROMA_PERSIST_DIR,
+    )
+    vectorstore.add_documents(chunks)
+    return vectorstore
+
+
 if __name__ == "__main__":
     documents = load_pdfs_from_directory(DATA_DIR)
     # print(f"Loaded {len(documents)} pages.")
@@ -176,3 +201,6 @@ if __name__ == "__main__":
 
     with open("first_page.txt", "w", encoding="utf-8") as file:
         file.write(documents[0].page_content)
+
+    vectorstore = build_vectorstore(chunks)
+    print(f"Persisted {len(chunks)} chunks to Chroma at '{CHROMA_PERSIST_DIR}'.")
