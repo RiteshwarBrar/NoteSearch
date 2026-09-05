@@ -1,0 +1,20 @@
+# Virtual environment
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Data folder (source PDFs + generated Chroma vector store)
+data/
+
+# Generated preview/debug output
+chunks_preview.txt
+first_page.txt
+
+# Env vars / secrets (if you add an OpenAI key or similar later)
+.env
+
+# OS/editor junk
+.DS_Store
+.vscode/
