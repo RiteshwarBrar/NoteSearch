@@ -14,7 +14,7 @@ chunks_preview.txt
 first_page.txt
 
 # Env vars / secrets (if you add an OpenAI key or similar later)
-#.env
+.env
 
 # OS/editor junk
 .DS_Store
