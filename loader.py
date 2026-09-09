@@ -8,6 +8,8 @@ from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharac
 
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_ollama import OllamaLLM
+from langchain_core.prompts import PromptTemplate
 
 load_dotenv()
 
@@ -17,6 +19,7 @@ CHUNK_OVERLAP = 300
 
 CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR")
 CHROMA_COLLECTION_NAME = os.getenv("CHROMA_COLLECTION_NAME")
+OLLAMA_MODEL = "mistral"
 
 
 def extract_page_spans(page):
@@ -185,6 +188,90 @@ def build_vectorstore(chunks):
     vectorstore.add_documents(chunks)
     return vectorstore
 
+def query_chunks(question: str, vectorstore=None, k: int = 5):
+    """Embed a question and return the top-k most similar chunks from Chroma.
+ 
+    Pass an existing `vectorstore` if you already have one in memory
+    (e.g. right after build_vectorstore()). If omitted, this reconnects
+    to the persisted Chroma store on disk, so you don't need to re-run
+    the full load/chunk/embed pipeline just to ask a question.
+    """
+    if vectorstore is None:
+        embedding_function = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+        vectorstore = Chroma(
+            collection_name=CHROMA_COLLECTION_NAME,
+            embedding_function=embedding_function,
+            persist_directory=CHROMA_PERSIST_DIR,
+        )
+ 
+    results = vectorstore.similarity_search(question, k=k)
+    return results
+
+
+PROMPT_TEMPLATE = PromptTemplate(
+    input_variables=["context", "question"],
+    template="""You are a course assistant answering questions about classics322 texts.
+Answer the question using ONLY the context provided below. Do not use any
+outside knowledge. If the context does not contain enough information to
+answer, say so explicitly instead of guessing.
+ 
+For every claim you make, cite the source it came from in this format:
+(filename, page N).
+ 
+Context:
+{context}
+ 
+Question: {question}
+ 
+Answer (with inline citations after each claim):""",
+)
+ 
+def build_prompt(question: str, chunks) -> str:
+    """Assemble the final prompt string: retrieved chunks (with source
+    metadata) + the question + citation instructions, using PROMPT_TEMPLATE.
+    """
+    context_blocks = []
+    for chunk in chunks:
+        meta = chunk.metadata
+        source_label = f"{meta.get('filename')}, page {meta.get('page_number')}"
+        context_blocks.append(f"[Source: {source_label}]\n{chunk.page_content}")
+ 
+    context = "\n\n---\n\n".join(context_blocks)
+    return PROMPT_TEMPLATE.format(context=context, question=question)
+
+def generate_answer(question: str, vectorstore=None, k: int = 5) -> dict:
+    """Full RAG step: retrieve top-k chunks for the question, build a
+    grounded prompt with citation instructions, and send it to Mistral
+    running locally via Ollama. Single entry point for the whole
+    pipeline: retrieval + generation with citations
+ 
+    Returns a dict:
+        {
+            "question": str,
+            "answer": str,           # the model's cited answer
+            "sources": list[dict],   # metadata for each retrieved chunk
+        }
+    """
+    chunks = query_chunks(question, vectorstore=vectorstore, k=k)
+ 
+    prompt = build_prompt(question, chunks)
+    llm = OllamaLLM(model=OLLAMA_MODEL)
+    answer = llm.invoke(prompt)
+ 
+    sources = [
+        {
+            "filename": chunk.metadata.get("filename"),
+            "page_number": chunk.metadata.get("page_number"),
+            "section_heading": chunk.metadata.get("section_heading"),
+        }
+        for chunk in chunks
+    ]
+ 
+    return {
+        "question": question,
+        "answer": answer,
+        "sources": sources,
+    }
 
 if __name__ == "__main__":
     documents = load_pdfs_from_directory(DATA_DIR)
