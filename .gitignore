@@ -5,9 +5,10 @@
 __pycache__/
 *.pyc
 
-# Data folder (source PDFs + generated Chroma vector store)
+# Data folder (source PDFs + generated Chroma vector store + local Hugging Face model)
 data/
 vectorstore/
+HF/
 
 # Generated preview/debug output
 chunks_preview.txt

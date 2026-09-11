@@ -1,11 +1,11 @@
 import os
+from pathlib import Path
 from dotenv import load_dotenv
 from collections import Counter
 
-import fitz  # PyMuPDF
+import pymupdf
 from langchain_core.documents import Document
 from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
-
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_ollama import OllamaLLM
@@ -21,6 +21,25 @@ CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR")
 CHROMA_COLLECTION_NAME = os.getenv("CHROMA_COLLECTION_NAME")
 OLLAMA_MODEL = "mistral"
 
+BASE_DIR = Path(__file__).resolve().parent
+EMBEDDING_MODEL_PATH = BASE_DIR / "HF" / "models" / "all-MiniLM-L6-v2"
+
+_embedding_function = None
+
+
+def get_embedding_function():
+    global _embedding_function
+    if _embedding_function is None:
+        if not EMBEDDING_MODEL_PATH.exists():
+            raise FileNotFoundError(
+                f"Bundled embedding model not found at {EMBEDDING_MODEL_PATH}. "
+                "Expected a local copy of all-MiniLM-L6-v2 saved there — see "
+                "the one-time SentenceTransformer(...).save(...) step used to "
+                "bundle it."
+            )
+        _embedding_function = HuggingFaceEmbeddings(model_name=str(EMBEDDING_MODEL_PATH))
+    return _embedding_function
+
 
 def extract_page_spans(page):
     """Extract text spans with font size / bold info from a single page."""
@@ -34,8 +53,8 @@ def extract_page_spans(page):
                     spans.append({
                         "text": text,
                         "size": round(span["size"], 1),
-                        "bold": bool(span["flags"] & 2**4),  # bit 4 = bold
-                        "y": span["bbox"][1],  # vertical position, for ordering
+                        "bold": bool(span["flags"] & 2**4),
+                        "y": span["bbox"][1],
                     })
     return spans
 
@@ -66,14 +85,14 @@ def find_heading_for_page(spans, body_size, size_threshold=1.15):
     if not candidates:
         return None
 
-    candidates.sort(key=lambda s: s["y"])  # topmost first
+    candidates.sort(key=lambda s: s["y"])
     return candidates[0]["text"]
 
 
 def load_pdf_with_headings(filepath: str):
     """Load a single PDF, using the TOC/bookmarks for headings when available,
     falling back to font-size heuristics otherwise."""
-    doc = fitz.open(filepath)
+    doc = pymupdf.open(filepath)
     filename = os.path.basename(filepath)
     documents = []
 
@@ -87,7 +106,7 @@ def load_pdf_with_headings(filepath: str):
 
     for page_num in range(len(doc)):
         page = doc[page_num]
-        actual_page = page_num + 1  # 1-indexed
+        actual_page = page_num + 1
 
         if use_toc:
             if actual_page in page_to_toc_heading:
@@ -147,7 +166,7 @@ def chunk_documents(documents):
     final_chunks = []
 
     for doc in documents:
-        # Wrap the page's heading + content as a small Markdown snippet
+        
         heading = doc.metadata.get("section_heading", "Unknown")
         markdown_text = f"## {heading}\n\n{doc.page_content}"
 
@@ -173,35 +192,45 @@ def chunk_documents(documents):
     return final_chunks
 
 
-def build_vectorstore(chunks):
+def build_vectorstore(chunks, persist_directory: str = None, collection_name: str = None):
     """Embed chunks and persist them into a local Chroma vector store.
-    Uses a local sentence-transformers model (no API key / network needed
-    after the first download) so it works offline for the class project.
+    persist_directory / collection_name default to the env-var globals
+    (CHROMA_PERSIST_DIR / CHROMA_COLLECTION_NAME) so the standalone
+    __main__ script below keeps working unchanged. The Flet UI passes
+    its own per-collection values explicitly instead.
+
     """
-    embedding_function = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+
+    persist_directory = persist_directory or CHROMA_PERSIST_DIR
+    collection_name = collection_name or CHROMA_COLLECTION_NAME
+
+    embedding_function = get_embedding_function()
 
     vectorstore = Chroma(
-        collection_name=CHROMA_COLLECTION_NAME,
+        collection_name=collection_name,
         embedding_function=embedding_function,
-        persist_directory=CHROMA_PERSIST_DIR,
+        persist_directory=persist_directory,
     )
     vectorstore.add_documents(chunks)
     return vectorstore
 
-def query_chunks(question: str, vectorstore=None, k: int = 5):
+
+def query_chunks(question: str, vectorstore=None, k: int = 5, persist_directory: str = None, collection_name: str = None):
     """Embed a question and return the top-k most similar chunks from Chroma.
- 
-    Pass an existing `vectorstore` if you already have one in memory
-    (e.g. right after build_vectorstore()). If omitted, this reconnects
-    to the persisted Chroma store on disk, so you don't need to re-run
-    the full load/chunk/embed pipeline just to ask a question.
+    Pass an existing `vectorstore` if you already have one in memory.
+    Otherwise this reconnects to a persisted Chroma store on disk —
+    persist_directory / collection_name default to the env-var globals,
+    or pass explicit values to target a specific collection.
     """
     if vectorstore is None:
-        embedding_function = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+
+        persist_directory = persist_directory or CHROMA_PERSIST_DIR
+        collection_name = collection_name or CHROMA_COLLECTION_NAME
+
         vectorstore = Chroma(
-            collection_name=CHROMA_COLLECTION_NAME,
-            embedding_function=embedding_function,
-            persist_directory=CHROMA_PERSIST_DIR,
+            collection_name=collection_name,
+            embedding_function=get_embedding_function(),
+            persist_directory=persist_directory,
         )
  
     results = vectorstore.similarity_search(question, k=k)
@@ -239,21 +268,21 @@ def build_prompt(question: str, chunks) -> str:
     context = "\n\n---\n\n".join(context_blocks)
     return PROMPT_TEMPLATE.format(context=context, question=question)
 
-def generate_answer(question: str, vectorstore=None, k: int = 5) -> dict:
+
+def generate_answer(question: str, vectorstore=None, k: int = 5, persist_directory: str = None, collection_name: str = None) -> dict:
     """Full RAG step: retrieve top-k chunks for the question, build a
     grounded prompt with citation instructions, and send it to Mistral
-    running locally via Ollama. Single entry point for the whole
-    pipeline: retrieval + generation with citations
+    running locally via Ollama.
  
     Returns a dict:
         {
             "question": str,
             "answer": str,           # the model's cited answer
-            "sources": list[dict],   # metadata for each retrieved chunk
+            "sources": list[dict],   # Filename, page_number, section_heading and snippet
         }
     """
-    chunks = query_chunks(question, vectorstore=vectorstore, k=k)
- 
+    chunks = query_chunks( question, vectorstore=vectorstore, k=k, persist_directory=persist_directory, collection_name=collection_name)
+
     prompt = build_prompt(question, chunks)
     llm = OllamaLLM(model=OLLAMA_MODEL)
     answer = llm.invoke(prompt)
@@ -263,6 +292,9 @@ def generate_answer(question: str, vectorstore=None, k: int = 5) -> dict:
             "filename": chunk.metadata.get("filename"),
             "page_number": chunk.metadata.get("page_number"),
             "section_heading": chunk.metadata.get("section_heading"),
+            "snippet": chunk.page_content[:220].strip() + (
+                "…" if len(chunk.page_content) > 220 else ""
+            ),
         }
         for chunk in chunks
     ]
@@ -273,12 +305,30 @@ def generate_answer(question: str, vectorstore=None, k: int = 5) -> dict:
         "sources": sources,
     }
 
+
+# UI integration points — called directly by app.py (Flet), each background-
+# threaded there. These just wire the pipeline above to a specific
+# collection's own directory instead of the global env-var settings.
+
+def ingest_pdf(pdf_path, collection_dir) -> None:
+    """Process one PDF (load -> chunk -> embed) into collection_dir's
+    own Chroma store, at collection_dir/chroma_db."""
+    documents = load_pdf_with_headings(str(pdf_path))
+    chunks = chunk_documents(documents)
+    persist_dir = str(Path(collection_dir) / "chroma_db")
+    build_vectorstore(chunks, persist_directory=persist_dir, collection_name="collection")
+
+
+def query_collection(question: str, collection_dir, k: int = 5) -> dict:
+    """Answer a question scoped to one collection's Chroma store."""
+    persist_dir = str(Path(collection_dir) / "chroma_db")
+    return generate_answer(
+        question, k=k, persist_directory=persist_dir, collection_name="collection",
+    )
+
+
 if __name__ == "__main__":
     documents = load_pdfs_from_directory(DATA_DIR)
-    # print(f"Loaded {len(documents)} pages.")
-    # print(f"First page content: {documents[0].page_content}")
-    # print(f"First page metadata: {documents[0].metadata}")
-
     chunks = chunk_documents(documents)
     with open("chunks_preview.txt", "w", encoding="utf-8") as f:
         for i, chunk in enumerate(chunks):
