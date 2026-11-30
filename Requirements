@@ -1,0 +1,11 @@
+flet
+platformdirs
+python-dotenv
+pymupdf
+langchain-core
+langchain-text-splitters
+langchain-chroma
+langchain-huggingface
+langchain-ollama
+ollama
+sentence-transformers

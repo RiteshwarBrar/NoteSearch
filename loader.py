@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 from collections import Counter
+import ollama
 
 import pymupdf
 from langchain_core.documents import Document
@@ -21,11 +22,26 @@ CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR")
 CHROMA_COLLECTION_NAME = os.getenv("CHROMA_COLLECTION_NAME")
 OLLAMA_MODEL = "mistral"
 
+# Three tiers offered in the UI's model picker. Chosen deliberately as models 
+# known for solid instruction-following at their parameter count.
+# MODEL_OPTIONS = [
+#     {"id": "mistral", "label": "Mistral 7B"},
+#     {"id": "llama3.2:3b", "label": "Llama 3.2 3B"},
+#     {"id": "llama3.2:1b", "label": "Llama 3.2 1B"},
+# ]
+
+def get_available_ollama_models() -> set:
+    """Return a set of model IDs available in the local Ollama installation."""
+    try:
+        models = ollama.list()
+        return (m["model"] for m in models["models"])
+    except Exception:
+        return set()
+
 BASE_DIR = Path(__file__).resolve().parent
 EMBEDDING_MODEL_PATH = BASE_DIR / "HF" / "models" / "all-MiniLM-L6-v2"
 
 _embedding_function = None
-
 
 def get_embedding_function():
     global _embedding_function
@@ -239,7 +255,7 @@ def query_chunks(question: str, vectorstore=None, k: int = 5, persist_directory:
 
 PROMPT_TEMPLATE = PromptTemplate(
     input_variables=["context", "question"],
-    template="""You are a course assistant answering questions about classics322 texts.
+    template="""You are a course assistant answering questions about literature texts.
 Answer the question using ONLY the context provided below. Do not use any
 outside knowledge. If the context does not contain enough information to
 answer, say so explicitly instead of guessing.
@@ -269,9 +285,9 @@ def build_prompt(question: str, chunks) -> str:
     return PROMPT_TEMPLATE.format(context=context, question=question)
 
 
-def generate_answer(question: str, vectorstore=None, k: int = 5, persist_directory: str = None, collection_name: str = None) -> dict:
+def generate_answer(question: str, vectorstore=None, k: int = 5, persist_directory: str = None, collection_name: str = None, model: str = OLLAMA_MODEL) -> dict:
     """Full RAG step: retrieve top-k chunks for the question, build a
-    grounded prompt with citation instructions, and send it to Mistral
+    grounded prompt with citation instructions, and send it to one of the LLMs
     running locally via Ollama.
  
     Returns a dict:
@@ -284,7 +300,7 @@ def generate_answer(question: str, vectorstore=None, k: int = 5, persist_directo
     chunks = query_chunks( question, vectorstore=vectorstore, k=k, persist_directory=persist_directory, collection_name=collection_name)
 
     prompt = build_prompt(question, chunks)
-    llm = OllamaLLM(model=OLLAMA_MODEL)
+    llm = OllamaLLM(model=model)
     answer = llm.invoke(prompt)
  
     sources = [
@@ -319,11 +335,11 @@ def ingest_pdf(pdf_path, collection_dir) -> None:
     build_vectorstore(chunks, persist_directory=persist_dir, collection_name="collection")
 
 
-def query_collection(question: str, collection_dir, k: int = 5) -> dict:
+def query_collection(question: str, collection_dir, k: int = 5, model: str = OLLAMA_MODEL) -> dict:
     """Answer a question scoped to one collection's Chroma store."""
     persist_dir = str(Path(collection_dir) / "chroma_db")
     return generate_answer(
-        question, k=k, persist_directory=persist_dir, collection_name="collection",
+        question, k=k, persist_directory=persist_dir, collection_name="collection", model=model
     )
 
 

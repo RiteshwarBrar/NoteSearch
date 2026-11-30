@@ -22,16 +22,20 @@ import platformdirs
 import queue
 import uuid
 
-from loader import ingest_pdf, query_collection
+from loader import ingest_pdf, query_collection, get_available_ollama_models
 #   ingest_pdf(pdf_path, collection_dir) -> None
 #       Loads the PDF, chunks it, embeds via HuggingFace all-MiniLM-L6-v2,
 #       and persists into collection_dir/chroma_db.
 #
-#   query_collection(question, collection_dir, k=5) -> dict
+#   query_collection(question, collection_dir, k=5, model="mistral") -> dict
 #       Retrieves top-k chunks from collection_dir/chroma_db, builds a
 #       cited prompt, and answers via Ollama (mistral). Returns:
 #       {"question": str, "answer": str,
 #        "sources": [{"filename", "page_number", "section_heading", "snippet"}, ...]}
+#
+#   MODEL_OPTIONS -> [{"id": "mistral", "label": "..."}, ...]
+#   get_available_ollama_models() -> set of installed model tags (e.g. {"mistral:latest"})
+#   is_model_available(model_id, installed) -> bool
 
 
 APP_DIR = Path(platformdirs.user_data_dir("NoteSearch"))
@@ -72,8 +76,6 @@ def add_file_to_collection(slug: str, filename: str) -> None:
     meta = load_metadata()
     meta[slug]["files"].append(filename)
     save_metadata(meta)
-
-
 
 # ------------------------------- UI --------------------------------------
 def main(page: ft.Page):
@@ -124,6 +126,43 @@ def main(page: ft.Page):
         new_collection_field.value = ""
         refresh_collection_list()
 
+    # ---- Left panel: LLM Selection ----
+        # Checked once at startup — a local HTTP call to Ollama, not the network.
+    # If Ollama isn't running yet, this just comes back empty and every
+    # option below is shown disabled rather than the app failing to launch.
+    installed_models = get_available_ollama_models()
+    model_options = []
+    default_model = None
+    for id, opt in enumerate(installed_models):
+        if default_model is None:
+            default_model = opt
+        model_options.append(
+            ft.DropdownOption(
+                key=id,
+                text=opt,
+                disabled= not default_model,
+            )
+        )
+
+    selected_model = {"value": default_model}
+
+    def handle_model_change(e):
+        selected_model["value"] = e.control.value
+
+    model_dropdown = ft.Dropdown(
+        label="Model",
+        value=default_model,
+        options=model_options,
+        width=280,
+    )
+    model_dropdown.on_change = handle_model_change
+
+    model_warning = ft.Text(
+        "No Ollama models detected — install one with 'ollama pull <model>' and restart the app."
+        if default_model is None else "",
+        size=12,
+        color=ft.Colors.RED_400,
+    )
     # ---- Middle panel: files in the selected collection ----
     file_list = ft.ListView(expand=True, spacing=2)
     ingest_status = ft.Text("", italic=True, color=ft.Colors.GREY_600)
@@ -249,14 +288,20 @@ def main(page: ft.Page):
             sources_column.controls.clear()
             page.update()
             return
+        if not selected_model["value"]:
+            answer_text.value = "No LLM model selected"
+            sources_column.controls.clear()
+            page.update()
+            return
+
         loading_indicator.visible = True
         answer_text.value = ""
         sources_column.controls.clear()
         page.update()
 
-        def run_query(question=question_field.value, coll_dir=COLLECTIONS_DIR / slug):
+        def run_query(question=question_field.value, coll_dir=COLLECTIONS_DIR / slug, model=selected_model["value"]):
                 try:
-                    result = query_collection(question, coll_dir) 
+                    result = query_collection(question, coll_dir, model=model) 
                     answer_text.value = result["answer"]
                     sources_column.controls.clear()
                     for i, s in enumerate(result.get("sources", []), start=1):
@@ -272,7 +317,7 @@ def main(page: ft.Page):
                                             color=ft.Colors.GREY_700),
                                 ]),
                                 padding=8,
-                                border=ft.Border.only(left=ft.border.BorderSide(2, ft.Colors.BLUE_GREY_200)),
+                                border=ft.Border.only(left=ft.BorderSide(2, ft.Colors.BLUE_GREY_200)),
                             )
                         )
                 except Exception as ex:
@@ -294,6 +339,9 @@ def main(page: ft.Page):
             ft.Row([new_collection_field, ft.IconButton(icon=ft.Icons.ADD, on_click=handle_create)]),
             ft.Divider(),
             collection_list,
+            ft.Divider(),
+            model_dropdown,
+            model_warning,
         ], expand=True),
     )
 
