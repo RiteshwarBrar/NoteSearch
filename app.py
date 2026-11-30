@@ -21,6 +21,7 @@ import flet as ft
 import platformdirs
 import queue
 import uuid
+import asyncio
 
 from loader import ingest_pdf, query_collection, get_available_ollama_models
 #   ingest_pdf(pdf_path, collection_dir) -> None
@@ -133,12 +134,12 @@ def main(page: ft.Page):
     installed_models = get_available_ollama_models()
     model_options = []
     default_model = None
-    for id, opt in enumerate(installed_models):
+    for opt in installed_models:
         if default_model is None:
             default_model = opt
         model_options.append(
             ft.DropdownOption(
-                key=id,
+                key=opt,
                 text=opt,
                 disabled= not default_model,
             )
@@ -222,7 +223,7 @@ def main(page: ft.Page):
             ingest_queue.task_done()
             pending_items.pop(item_id, None)
 
-    threading.Thread(target=ingest_worker, daemon=True).start()
+    page.run_thread(ingest_worker)
 
     async def handle_pick_files(e):
         if not selected_slug["value"]:
@@ -276,7 +277,7 @@ def main(page: ft.Page):
     sources_column = ft.Column(spacing=8)
     loading_indicator = ft.ProgressRing(visible=False, width=18, height=18)
 
-    def handle_ask(e):
+    async def handle_ask(e):
         slug = selected_slug["value"]
         if not slug:
             answer_text.value = "Select a collection first."
@@ -294,40 +295,50 @@ def main(page: ft.Page):
             page.update()
             return
 
+        question = question_field.value.strip()
+        coll_dir = COLLECTIONS_DIR / slug
+        model = selected_model["value"]
+
         loading_indicator.visible = True
         answer_text.value = ""
         sources_column.controls.clear()
         page.update()
 
-        def run_query(question=question_field.value, coll_dir=COLLECTIONS_DIR / slug, model=selected_model["value"]):
-                try:
-                    result = query_collection(question, coll_dir, model=model) 
-                    answer_text.value = result["answer"]
-                    sources_column.controls.clear()
-                    for i, s in enumerate(result.get("sources", []), start=1):
-                        sources_column.controls.append(
-                            ft.Container(
-                                content=ft.Column([
-                                    ft.Text(
-                                        f"{i}. {s.get('filename', 'Unknown')} — "
-                                        f"p.{s.get('page_number', '?')}  ({s.get('section_heading', '')})",
-                                        weight=ft.FontWeight.W_600,
-                                    ),
-                                    ft.Text(s.get("snippet", ""), italic=True, size=13,
-                                            color=ft.Colors.GREY_700),
-                                ]),
-                                padding=8,
-                                border=ft.Border.only(left=ft.BorderSide(2, ft.Colors.BLUE_GREY_200)),
-                            )
-                        )
-                except Exception as ex:
-                    answer_text.value = f"Something went wrong: {ex}"
-                    sources_column.controls.clear()
-                finally:
-                    loading_indicator.visible = False
-                    page.update()
+        try:
+            result = await asyncio.to_thread(
+                query_collection, question, coll_dir, model=model
+            )
+            answer_text.value = result["answer"]
+            sources_column.controls.clear()
+            for i, s in enumerate(result.get("sources", []), start=1):
+                heading = s.get("section_heading", "")
+                if heading == "Unkown":
+                    heading = ""
+                else:
+                    heading = f" ({heading})"
+                sources_column.controls.append(
+                    ft.Container(
+                        content=ft.Column([
+                            ft.Text(
+                                f"{i}. {s.get('filename', 'Unknown')} — "
+                                f"pg.{s.get('page_number', '?')}{heading}",
+                                weight=ft.FontWeight.W_600,
+                            ),
+                            ft.Text(s.get("snippet", ""), italic=True, size=13,
+                                    color=ft.Colors.GREY_700),
+                        ]),
+                        padding=8,
+                        border=ft.Border.only(left=ft.BorderSide(2, ft.Colors.BLUE_GREY_200)),
+                    )
+                )
+        except Exception as ex:
+            answer_text.value = f"Something went wrong: {ex}"
+            sources_column.controls.clear()
+        finally:
+            loading_indicator.visible = False
+            page.update()
 
-        threading.Thread(target=run_query, daemon=True).start()
+        
 
     # ---- Layout ----
     left_panel = ft.Container(
