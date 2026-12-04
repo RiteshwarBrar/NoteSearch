@@ -326,9 +326,21 @@ def generate_answer(question: str, vectorstore=None, k: int = 5, persist_directo
 # threaded there. These just wire the pipeline above to a specific
 # collection's own directory instead of the global env-var settings.
 
+def delete_pdf(filename, collection_dir) -> None:
+    """Delete a PDF and its associated Chroma store from a collection."""
+    vectorstore = Chroma(
+        collection_name="collection",
+        embedding_function=get_embedding_function(),
+        persist_directory=str(Path(collection_dir) / "chroma_db"),
+    )
+    ids = vectorstore.get(where={"filename": filename})["ids"]
+    if ids:
+        vectorstore.delete(ids=ids)
+
 def ingest_pdf(pdf_path, collection_dir) -> None:
     """Process one PDF (load -> chunk -> embed) into collection_dir's
     own Chroma store, at collection_dir/chroma_db."""
+    delete_pdf(Path(pdf_path).name, collection_dir)
     documents = load_pdf_with_headings(str(pdf_path))
     chunks = chunk_documents(documents)
     persist_dir = str(Path(collection_dir) / "chroma_db")

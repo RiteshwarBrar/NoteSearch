@@ -23,7 +23,7 @@ import queue
 import uuid
 import asyncio
 
-from loader import ingest_pdf, query_collection, get_available_ollama_models
+from loader import ingest_pdf, delete_pdf, query_collection, get_available_ollama_models
 #   ingest_pdf(pdf_path, collection_dir) -> None
 #       Loads the PDF, chunks it, embeds via HuggingFace all-MiniLM-L6-v2,
 #       and persists into collection_dir/chroma_db.
@@ -75,7 +75,19 @@ def delete_collection(slug: str) -> None:
 
 def add_file_to_collection(slug: str, filename: str) -> None:
     meta = load_metadata()
+    if filename in meta[slug]["files"]:
+        pass# To-Do: warn that duplicate will replace existing file
     meta[slug]["files"].append(filename)
+    save_metadata(meta)
+
+def remove_file_from_collection(slug: str, filename: str) -> None:
+    coll_dir = COLLECTIONS_DIR / slug
+    delete_pdf(filename, coll_dir)
+    (coll_dir / "source_pdfs" / filename).unlink(missing_ok=True)
+
+    meta = load_metadata()
+    if filename in meta[slug]["files"]:
+        meta[slug]["files"].remove(filename)
     save_metadata(meta)
 
 # ------------------------------- UI --------------------------------------
@@ -117,7 +129,7 @@ def main(page: ft.Page):
             sources_column.controls.clear()
         refresh_collection_list()
 
-    new_collection_field = ft.TextField(label="New collection name", expand=True)
+    new_collection_field = ft.TextField(label="New collection name", expand=True, border_color=ft.Colors.GREY_600)
 
     def handle_create(e):
         name = new_collection_field.value.strip()
@@ -154,6 +166,7 @@ def main(page: ft.Page):
         label="Model",
         value=default_model,
         options=model_options,
+        border_color=ft.Colors.GREY_600,
         width=280,
     )
     model_dropdown.on_change = handle_model_change
@@ -218,12 +231,43 @@ def main(page: ft.Page):
                 # An uncaught error would silently kill the thread and
                 # stop all future ingestion for this session.
                 item["status_text"].value = f"failed: {ex}"
-            refresh_collection_list()
-            page.update()
-            ingest_queue.task_done()
-            pending_items.pop(item_id, None)
+            finally:
+                refresh_collection_list()
+                page.update()
+                ingest_queue.task_done()
+                pending_items.pop(item_id, None)
 
-    page.run_thread(ingest_worker)
+    threading.Thread(target=ingest_worker, daemon=True).start()
+    # page.run_thread(ingest_worker) // TO-DO 
+
+    async def handle_remove_file(slug: str, fname: str, row):
+        # Block removal while the file is queued or being ingested, otherwise the
+        # worker would try to read a PDF that no longer exists.
+        if any(i["pdf_path"].name == fname and i["status"] in ("queued", "processing")
+            for i in pending_items.values()):
+            ingest_status.value = f"'{fname}' is still in the queue, try again when it's done."
+            page.update()
+            return
+
+        await asyncio.to_thread(remove_file_from_collection, slug, fname)
+        if row in file_list.controls:
+            file_list.controls.remove(row)
+        ingest_status.value = ""
+        refresh_collection_list()   # updates the "N file(s)" count and calls page.update()
+
+
+    def make_saved_file_row(slug: str, fname: str):
+        row = ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
+        row.controls = [
+            ft.Text(fname, expand=True),
+            ft.IconButton(
+                icon=ft.Icons.DELETE_OUTLINE,
+                icon_size=16,
+                tooltip="Remove file",
+                on_click=lambda e, s=slug, f=fname, r=row: page.run_task(handle_remove_file, s, f, r),
+            ),
+        ]
+        return row
 
     async def handle_pick_files(e):
         if not selected_slug["value"]:
@@ -257,6 +301,7 @@ def main(page: ft.Page):
     add_pdf_btn = ft.Button(
         "Add PDFs",
         icon=ft.Icons.UPLOAD_FILE,
+        bgcolor="#111418",
         on_click=handle_pick_files,
     )
 
@@ -266,13 +311,13 @@ def main(page: ft.Page):
         meta = load_metadata()
         file_list.controls.clear()
         for fname in meta[slug]["files"]:
-            file_list.controls.append(ft.Text(fname))
+            file_list.controls.append(make_saved_file_row(slug, fname))
         answer_text.value = ""
         sources_column.controls.clear()
         refresh_collection_list()
 
     # ---- Right panel: ask a question ----
-    question_field = ft.TextField(label="Ask about this collection", expand=True)
+    question_field = ft.TextField(label="Ask about this collection", expand=True, border_color=ft.Colors.GREY_600)
     answer_text = ft.Text(selectable=True, size=15)
     sources_column = ft.Column(spacing=8)
     loading_indicator = ft.ProgressRing(visible=False, width=18, height=18)
@@ -343,7 +388,7 @@ def main(page: ft.Page):
     # ---- Layout ----
     left_panel = ft.Container(
         width=240,
-        bgcolor=ft.Colors.BLUE_GREY_50,
+        bgcolor="#282f39",
         padding=12,
         content=ft.Column([
             ft.Text("Collections", weight=ft.FontWeight.BOLD, size=16),
@@ -358,6 +403,7 @@ def main(page: ft.Page):
 
     middle_panel = ft.Container(
         width=220,
+        bgcolor="#222830",
         padding=12,
         content=ft.Column([
             ft.Text("Files", weight=ft.FontWeight.BOLD, size=16),
@@ -370,9 +416,10 @@ def main(page: ft.Page):
 
     right_panel = ft.Container(
         expand=True,
+        bgcolor="#111418",
         padding=16,
         content=ft.Column([
-            ft.Row([question_field, ft.Button("Ask", on_click=handle_ask), loading_indicator]),
+            ft.Row([question_field, ft.Button("Ask", on_click=handle_ask, bgcolor="#222830"), loading_indicator]),
             ft.Divider(),
             ft.Text("Answer", weight=ft.FontWeight.BOLD, size=13, color=ft.Colors.GREY_600),
             answer_text,
@@ -381,8 +428,9 @@ def main(page: ft.Page):
             sources_column,
         ], scroll=ft.ScrollMode.AUTO, expand=True),
     )
-
-    page.add(ft.Row([left_panel, middle_panel, right_panel], expand=True))
+    page.padding = 0
+    page.bgcolor = "red"
+    page.add(ft.Row([left_panel, middle_panel, right_panel], expand=True, spacing=0))
     refresh_collection_list()
     
 
