@@ -12,6 +12,7 @@ is in loader.py — this file just calls its functions.
 """
 
 import json
+import os
 import shutil
 import threading
 from pathlib import Path
@@ -43,6 +44,7 @@ APP_DIR = Path(platformdirs.user_data_dir("NoteSearch"))
 COLLECTIONS_DIR = APP_DIR / "collections"
 METADATA_FILE = APP_DIR / "collections.json"
 COLLECTIONS_DIR.mkdir(parents=True, exist_ok=True)
+MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
 
 # Local file/collection management — no database, just folders + a JSON index
 def load_metadata() -> dict:
@@ -50,10 +52,8 @@ def load_metadata() -> dict:
         return json.loads(METADATA_FILE.read_text())
     return {}
 
-
 def save_metadata(meta: dict) -> None:
     METADATA_FILE.write_text(json.dumps(meta, indent=2))
-
 
 def create_collection(name: str) -> None:
     slug = name.strip().lower().replace(" ", "-")
@@ -65,13 +65,15 @@ def create_collection(name: str) -> None:
     meta[slug] = {"name": name, "created": datetime.now().isoformat(), "files": []}
     save_metadata(meta)
 
-
 def delete_collection(slug: str) -> None:
     shutil.rmtree(COLLECTIONS_DIR / slug, ignore_errors=True)
     meta = load_metadata()
     meta.pop(slug, None)
     save_metadata(meta)
-
+#TO-DO: refresh UI once file is done ingesting, so that the file list and the status updates immediately
+# "N file(s)" count already updates immediately so look into that.
+# Warning for replacing an existing file in a collection on duplicate filename.
+# Test if duplicate name actually replaces the existing file in the collection, and if not, implement that.
 
 def add_file_to_collection(slug: str, filename: str) -> None:
     meta = load_metadata()
@@ -128,6 +130,7 @@ def main(page: ft.Page):
             answer_text.value = ""
             sources_column.controls.clear()
         refresh_collection_list()
+        set_file_section_title()
 
     new_collection_field = ft.TextField(label="New collection name", expand=True, border_color=ft.Colors.GREY_600)
 
@@ -138,6 +141,7 @@ def main(page: ft.Page):
         create_collection(name)
         new_collection_field.value = ""
         refresh_collection_list()
+        set_file_section_title()
 
     # ---- Left panel: LLM Selection ----
         # Checked once at startup — a local HTTP call to Ollama, not the network.
@@ -209,7 +213,14 @@ def main(page: ft.Page):
             [ft.Text(name, expand=True), status_text, cancel_btn],
             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
         )
-        return row, status_text, cancel_btn
+        card = ft.Container(
+            content=row,
+            bgcolor="#282f39",
+            border=ft.Border.all(1, "#282f39"),
+            border_radius=6,
+            padding=10,
+        )
+        return card, status_text, cancel_btn
 
     def ingest_worker():
         while True:
@@ -232,13 +243,12 @@ def main(page: ft.Page):
                 # stop all future ingestion for this session.
                 item["status_text"].value = f"failed: {ex}"
             finally:
-                refresh_collection_list()
                 page.update()
+                refresh_collection_list()
                 ingest_queue.task_done()
                 pending_items.pop(item_id, None)
 
     threading.Thread(target=ingest_worker, daemon=True).start()
-    # page.run_thread(ingest_worker) // TO-DO 
 
     async def handle_remove_file(slug: str, fname: str, row):
         # Block removal while the file is queued or being ingested, otherwise the
@@ -267,7 +277,14 @@ def main(page: ft.Page):
                 on_click=lambda e, s=slug, f=fname, r=row: page.run_task(handle_remove_file, s, f, r),
             ),
         ]
-        return row
+        card = ft.Container(
+            content=row,
+            bgcolor="#282f39",
+            border=ft.Border.all(1, "#282f39"),
+            border_radius=6,
+            padding=10,
+        )
+        return card
 
     async def handle_pick_files(e):
         if not selected_slug["value"]:
@@ -280,6 +297,10 @@ def main(page: ft.Page):
 
         for f in files:
             src = Path(f.path)
+            if os.path.getsize(src) > MAX_PDF_BYTES:
+                ingest_status.value = f"'{src.name}' is too large (> {MAX_PDF_BYTES / (1024*1024)} MB)"
+                page.update()
+                continue
             dest = coll_dir / "source_pdfs" / src.name
             shutil.copy(src, dest)
             add_file_to_collection(slug, src.name)
@@ -315,6 +336,7 @@ def main(page: ft.Page):
         answer_text.value = ""
         sources_column.controls.clear()
         refresh_collection_list()
+        set_file_section_title()
 
     # ---- Right panel: ask a question ----
     question_field = ft.TextField(label="Ask about this collection", expand=True, border_color=ft.Colors.GREY_600)
@@ -357,7 +379,7 @@ def main(page: ft.Page):
             sources_column.controls.clear()
             for i, s in enumerate(result.get("sources", []), start=1):
                 heading = s.get("section_heading", "")
-                if heading == "Unkown":
+                if heading == "Unknown":
                     heading = ""
                 else:
                     heading = f" ({heading})"
@@ -383,7 +405,17 @@ def main(page: ft.Page):
             loading_indicator.visible = False
             page.update()
 
-        
+    file_section_title = ft.Text(f"Files", weight=ft.FontWeight.BOLD, size=16)
+
+    def set_file_section_title():
+        slug = selected_slug["value"]
+        if slug:
+            meta = load_metadata()
+            name = meta[slug]["name"]
+            file_section_title.value = f"Files for {name}"
+        else:
+            file_section_title.value = "Files"
+        page.update()
 
     # ---- Layout ----
     left_panel = ft.Container(
@@ -404,9 +436,9 @@ def main(page: ft.Page):
     middle_panel = ft.Container(
         width=220,
         bgcolor="#222830",
-        padding=12,
+        padding=16,
         content=ft.Column([
-            ft.Text("Files", weight=ft.FontWeight.BOLD, size=16),
+            file_section_title,
             add_pdf_btn,
             ingest_status,
             ft.Divider(),
