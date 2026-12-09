@@ -20,9 +20,9 @@ from datetime import datetime
 
 import flet as ft
 import platformdirs
-import queue
 import uuid
 import asyncio
+import traceback
 
 from loader import ingest_pdf, delete_pdf, query_collection, get_available_ollama_models
 #   ingest_pdf(pdf_path, collection_dir) -> None
@@ -128,6 +128,7 @@ def main(page: ft.Page):
 
     # ---- Left panel: collection list ----
     collection_list = ft.ListView(expand=True, spacing=4)
+    collection_status = ft.Text("", size=12, color=ft.Colors.RED_400)
 
     def refresh_collection_list():
         rows = []
@@ -149,6 +150,15 @@ def main(page: ft.Page):
         page.update()
 
     def handle_delete(slug: str):
+        with _status_lock:
+            busy = any(i["slug"] == slug for i in pending_items.values())
+        if busy:
+            collection_status.value = f"Cannot delete collection '{slug}' while files are being ingested."
+            collection_warning.visible = True
+            page.update()
+            return
+        collection_status.value = ""
+        collection_warning.visible = False
         delete_collection(slug)
         if selected_slug["value"] == slug:
             selected_slug["value"] = None
@@ -187,7 +197,6 @@ def main(page: ft.Page):
             ft.DropdownOption(
                 key=opt,
                 text=opt,
-                disabled= not default_model,
             )
         )
 
@@ -214,11 +223,12 @@ def main(page: ft.Page):
     # ---- Middle panel: files in the selected collection ----
     file_list = ft.ListView(expand=True, spacing=2)
     ingest_status = ft.Text("", italic=True, color=ft.Colors.GREY_600)
-
+    ingestion_warning = ft.Container(visible=False, content=ingest_status)
+    collection_warning = ft.Container(visible=False, content=collection_status)
     file_picker = ft.FilePicker()
     page.services.append(file_picker)
 
-    ingest_queue = queue.Queue()
+    ingest_queue = asyncio.Queue()
     pending_items = {}
     _status_lock = threading.Lock()  # for thread-safe status updates
 
@@ -263,7 +273,8 @@ def main(page: ft.Page):
         )
         action_button = cancel_btn if status == "queued" else delete_btn
 
-        status_text = ft.Text(status, color=colors[status]) 
+        status_text = ft.Text(status, color=colors.get(status), size=12, tooltip=info.get("error")) if status != "done" else ft.Icon(ft.Icons.CHECK, color=colors.get(status), size=16)
+
         row = ft.Row(
             [ft.Text(fname, expand=True), status_text, action_button],
             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
@@ -285,47 +296,43 @@ def main(page: ft.Page):
         file_list.controls = rows
         page.update()
 
-    async def refresh_ui():
-        refresh_file_list()
-        refresh_collection_list()
-
-    def ingest_worker():
+    async def ingest_worker():
         while True:
-            item_id = ingest_queue.get()
+            item_id = await ingest_queue.get()
             try:
                 with _status_lock:
                     item = pending_items.get(item_id)
                     if item is None or item["status"] != "queued":
-                        # ingest_queue.task_done()
                         continue
                     # check if collection exists in metadata, if not, remove from pending_items queued for that collection and continue
                     if item["slug"] not in load_metadata():
-                        with _status_lock:
-                            pending_items.pop(item_id, None)
+                        pending_items.pop(item_id, None)
                         continue
                     item["status"] = "processing"
                 slug, fname = item["slug"], item["pdf_path"].name
                 set_file_status(slug, fname, "processing")
-                page.run_task(refresh_ui)  
+                refresh_file_list() 
 
                 try:
-                    ingest_pdf(item["pdf_path"], item["coll_dir"])
+                    await asyncio.to_thread(ingest_pdf, item["pdf_path"], item["coll_dir"])
                     set_file_status(slug, fname, "done")
                 except Exception as ex:
                     try:
-                        delete_pdf(fname, item["coll_dir"])
+                        await asyncio.to_thread(delete_pdf, fname, item["coll_dir"])
                     except Exception:
                         pass
                     set_file_status(slug, fname, "failed", str(ex))
                 finally:
                     with _status_lock:
                         pending_items.pop(item_id, None)
-                    page.run_task(refresh_ui)
+                    refresh_file_list()
+                    refresh_collection_list()
             except Exception as ex:
-                print(f"Error in ingest_worker: {ex}\n{ex.__traceback__}")
+                traceback.print_exc()
             finally:
                 ingest_queue.task_done()
-    threading.Thread(target=ingest_worker, daemon=True).start()
+
+    page.run_task(ingest_worker)
 
     async def handle_remove_file(slug: str, fname: str):
         with _status_lock:
@@ -333,38 +340,49 @@ def main(page: ft.Page):
                          for i in pending_items.values())
         if busy:
             ingest_status.value = f"'{fname}' is still in the queue, try again when it's done."
+            ingestion_warning.visible = True
             page.update()
             return
-
-        await asyncio.to_thread(remove_file_from_collection, slug, fname)
+        try:
+            await asyncio.to_thread(remove_file_from_collection, slug, fname)
+        except Exception as ex:
+            ingest_status.value = f"Couldn't remove '{fname}': {ex}"
+            ingestion_warning.visible = True
+            page.update()
+            return
         ingest_status.value = ""
+        ingestion_warning.visible = False
         refresh_file_list()
         refresh_collection_list()
 
     async def handle_pick_files(e):
-        if not selected_slug["value"]:
+        ingestion_warning.visible = False
+        slug = selected_slug["value"]
+        if not slug:
             return
         files = await file_picker.pick_files(allow_multiple=True, allowed_extensions=["pdf"])
         if not files:
             return
-        slug = selected_slug["value"]
         coll_dir = COLLECTIONS_DIR / slug
 
         for f in files:
             src = Path(f.path)
             if os.path.getsize(src) > MAX_PDF_BYTES:
                 ingest_status.value = f"'{src.name}' is too large (> {MAX_PDF_BYTES / (1024*1024)} MB)"
+                ingestion_warning.visible = True
                 continue
             with _status_lock:
                 if any(i["slug"] == slug and i["pdf_path"].name == src.name for i in pending_items.values()):
                     ingest_status.value = f"'{src.name}' is already queued or being processed"
+                    ingestion_warning.visible = True
                     continue
             if file_exists_in_collection(slug, src.name):
                 #TO-DO: implement a warning for replacing an existing file in a collection on duplicate filename. Use AlertDialog or something similar to ask the user if they want to replace the existing file.
                 ingest_status.value = f"'{src.name}' already exists in the collection, the old file will be replaced."
+                ingestion_warning.visible = True
                 await asyncio.to_thread(remove_file_from_collection, slug, src.name)
             dest = coll_dir / "source_pdfs" / src.name
-            shutil.copy(src, dest)
+            await asyncio.to_thread(shutil.copy, src, dest)
             set_file_status(slug, src.name, "queued")
             item_id = uuid.uuid4().hex
             with _status_lock:
@@ -374,26 +392,38 @@ def main(page: ft.Page):
                     "status": "queued",
                     "slug": slug,
                 }
-            ingest_queue.put(item_id)
+            ingest_queue.put_nowait(item_id)
         refresh_file_list()
         refresh_collection_list()
 
 
-    add_pdf_btn = ft.Button(
-        "Add PDFs",
-        icon=ft.Icons.UPLOAD_FILE,
-        bgcolor="#111418",
-        on_click=handle_pick_files,
-    )
+    add_pdf_btn = ft.Row([
+        ft.Button(
+            "Add PDFs",
+            icon=ft.Icons.UPLOAD_FILE,
+            bgcolor="#111418",
+            color=ft.Colors.WHITE,
+            on_click=handle_pick_files,)
+    ], alignment=ft.MainAxisAlignment.CENTER,)
 
     def select_collection(slug: str):
         selected_slug["value"] = slug
-        refresh_file_list()
+        left_panel.visible = False
+        middle_panel.visible = True
         answer_text.value = ""
         sources_column.controls.clear()
+        ingest_status.value = ""
+        ingestion_warning.visible = False
+        collection_status.value = ""
+        collection_warning.visible = False
+        refresh_file_list()
         refresh_collection_list()
         set_file_section_title()
 
+    def handle_back(e):
+        middle_panel.visible = False
+        left_panel.visible = True
+        page.update()
     # ---- Right panel: ask a question ----
     question_field = ft.TextField(label="Ask about this collection", expand=True, border_color=ft.Colors.GREY_600)
     answer_text = ft.Text(selectable=True, size=15)
@@ -461,8 +491,7 @@ def main(page: ft.Page):
             loading_indicator.visible = False
             page.update()
 
-    file_section_title = ft.Text(f"Files", weight=ft.FontWeight.BOLD, size=16)
-
+    file_section_title = ft.Text(f"Files", weight=ft.FontWeight.BOLD, size=16, overflow=ft.TextOverflow.ELLIPSIS, max_lines=1)
     def set_file_section_title():
         slug = selected_slug["value"]
         if slug:
@@ -483,6 +512,7 @@ def main(page: ft.Page):
             ft.Row([new_collection_field, ft.IconButton(icon=ft.Icons.ADD, on_click=handle_create)]),
             ft.Divider(),
             collection_list,
+            collection_warning,
             ft.Divider(),
             model_dropdown,
             model_warning,
@@ -490,13 +520,17 @@ def main(page: ft.Page):
     )
 
     middle_panel = ft.Container(
-        width=220,
+        width=240,
+        visible=False,
         bgcolor="#222830",
-        padding=16,
+        padding=12,
         content=ft.Column([
-            file_section_title,
+            ft.Row([
+            ft.IconButton(icon=ft.Icons.ARROW_BACK, tooltip="Back to collections panel", on_click=handle_back),
+            file_section_title
+            ]),
             add_pdf_btn,
-            ingest_status,
+            ingestion_warning,
             ft.Divider(),
             file_list,
         ], expand=True),
@@ -505,7 +539,7 @@ def main(page: ft.Page):
     right_panel = ft.Container(
         expand=True,
         bgcolor="#111418",
-        padding=16,
+        padding=12,
         content=ft.Column([
             ft.Row([question_field, ft.Button("Ask", on_click=handle_ask, bgcolor="#222830"), loading_indicator]),
             ft.Divider(),
@@ -517,7 +551,6 @@ def main(page: ft.Page):
         ], scroll=ft.ScrollMode.AUTO, expand=True),
     )
     page.padding = 0
-    page.bgcolor = "red"
     page.add(ft.Row([left_panel, middle_panel, right_panel], expand=True, spacing=0))
     refresh_collection_list()
     
