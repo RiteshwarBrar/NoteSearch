@@ -1,0 +1,11 @@
+flet==0.86.5
+platformdirs==4.11.8
+python-dotenv==1.2.3
+pymupdf==1.28.2
+langchain-core==1.6.1
+langchain-text-splitters==1.1.2
+langchain-chroma==1.1.0
+langchain-huggingface==1.2.2
+langchain-ollama==1.1.0
+ollama==0.6.2
+sentence-transformers==6.0.1

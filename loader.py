@@ -3,7 +3,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from collections import Counter
 import ollama
-
+import sys
 import pymupdf
 from langchain_core.documents import Document
 from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
@@ -38,8 +38,10 @@ def get_available_ollama_models() -> set:
         return (m["model"] for m in models["models"])
     except Exception:
         return set()
-
-BASE_DIR = Path(__file__).resolve().parent
+if getattr(sys, "frozen", False): # running as a packaged app
+    BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+else: # running as a script
+    BASE_DIR = Path(__file__).resolve().parent
 EMBEDDING_MODEL_PATH = BASE_DIR / "HF" / "models" / "all-MiniLM-L6-v2"
 
 _embedding_function = None
