@@ -29,6 +29,7 @@ OLLAMA_MODEL = "mistral"
 #     {"id": "llama3.2:3b", "label": "Llama 3.2 3B"},
 #     {"id": "llama3.2:1b", "label": "Llama 3.2 1B"},
 # ]
+# TO-DO: retry grabbing the list of modles on a button click, so the UI can show the latest available models without restarting the app.
 
 def get_available_ollama_models() -> set:
     """Return a set of model IDs available in the local Ollama installation."""
