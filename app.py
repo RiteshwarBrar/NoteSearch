@@ -106,15 +106,61 @@ def remove_file_from_collection(slug: str, filename: str) -> None:
         meta.get(slug, {}).get("files", {}).pop(filename, None)
         save_metadata(meta)
 
-def recover_on_startup():
+def reconcile_on_startup():
     with _meta_lock:
-        meta = load_metadata()
-        for info in meta.values():
-            if isinstance(info["files"], list):          # old format
-                info["files"] = {n: {"status": "done"} for n in info["files"]}
-            for entry in info["files"].values():
-                if entry.get("status") in ("queued", "processing"):
+        try:
+            meta = load_metadata()
+        except (json.JSONDecodeError, OSError):
+            meta = {}  # corrupt/unreadable index: rebuild from disk below
+
+        # 1. Collections in JSON whose folder is gone -> drop
+        for slug in list(meta):
+            if not (COLLECTIONS_DIR / slug).is_dir():
+                del meta[slug]
+
+        # 2. Collection folders on disk that JSON doesn't know -> adopt
+        for d in COLLECTIONS_DIR.iterdir():
+            if d.is_dir() and d.name not in meta:
+                meta[d.name] = {
+                    "name": d.name,
+                    "created": datetime.fromtimestamp(d.stat().st_ctime).isoformat(),
+                    "files": {},
+                }
+
+        # 3. Reconcile files inside each collection
+        for slug, info in meta.items():
+            coll_dir = COLLECTIONS_DIR / slug
+            pdf_dir = coll_dir / "source_pdfs"
+            chroma_dir = coll_dir / "chroma_db"
+            pdf_dir.mkdir(parents=True, exist_ok=True)
+            chroma_dir.mkdir(parents=True, exist_ok=True)
+
+            files = info.get("files", {})
+            if isinstance(files, list):  # old format
+                files = {n: {"status": "done"} for n in files}
+
+            on_disk = {p.name for p in pdf_dir.iterdir()
+                       if p.is_file() and p.suffix.lower() == ".pdf"}
+            index_present = any(chroma_dir.iterdir())
+
+            for fname in list(files):
+                entry = files[fname]
+                if fname not in on_disk:
+                    del files[fname]          # PDF deleted -> drop entry
+                elif entry.get("status") in ("queued", "processing"):
                     entry["status"], entry["error"] = "failed", "interrupted"
+                elif entry.get("status") == "done" and not index_present:
+                    entry["status"], entry["error"] = "failed", "index missing"
+
+            for fname in on_disk - files.keys():   # PDF on disk, not in JSON
+                files[fname] = {
+                    "added": datetime.now().isoformat(),
+                    "status": "failed",
+                    "error": "not indexed",
+                }
+
+            info["files"] = files
+
         save_metadata(meta)
 
 # ------------------------------- UI --------------------------------------
@@ -125,7 +171,126 @@ def main(page: ft.Page):
     page.padding = 0
 
     selected_slug = {"value": None}  # simple mutable holder for closures
+    # ---- Footer: LLM Selection ----
+        
+    # Checked once at startup — a local HTTP call to Ollama, not the network.
+    # If Ollama isn't running yet, this just comes back empty and every
+    # option below is shown disabled rather than the app failing to launch.
+    def make_pop_up(text: str) -> ft.Tooltip:
+        return ft.Tooltip(
+            message=text,
+            padding=12,
+            decoration=ft.BoxDecoration(
+                border_radius=ft.BorderRadius.all(8),
+                bgcolor="#111418",
+                border=ft.Border.all(1, "#222830"),
+            ),
+            text_style=ft.TextStyle(size=12, color=ft.Colors.WHITE),
+        )
 
+    selected_model = {"value": None}
+
+    model_dropdown = ft.Dropdown(
+        label="Model",
+        options=[],
+        border_color=ft.Colors.GREY_600,
+        width=280,
+        text_size=12,
+        label_style=ft.TextStyle(size=12),
+        dense=True,
+        content_padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+    )
+
+    model_dropdown.on_change = lambda e: selected_model.update(value = e.control.value)
+
+    model_warning_icon = ft.Icon(
+            ft.Icons.WARNING_AMBER_ROUNDED,
+            size=18,
+            color=ft.Colors.GREY_600,
+            tooltip=make_pop_up("No model warnings"),
+        )
+
+    def set_model_warnings(message: str | None) -> None:
+        if message:
+            model_warning_icon.color = ft.Colors.RED_400
+            model_warning_icon.tooltip = make_pop_up(message)
+        else:
+            model_warning_icon.color = ft.Colors.GREY_600
+            model_warning_icon.tooltip = make_pop_up("No model warnings")
+
+    def build_model_list(installed) -> None:
+        """Build/Rebuild the list of installed models while
+        keeping the current selection if it's still installed."""
+        tags = sorted(installed)
+        model_dropdown.options = [ft.DropdownOption(key=name, text=name) for name in tags]
+        current = selected_model["value"]
+        if current not in tags:
+            current = tags[0] if tags else None
+        selected_model["value"] = current
+        model_dropdown.value = current
+        set_model_warnings(
+            None if tags else
+            "No models detected.\n Make sure Ollama is running, install a model with \n'ollama pull <model_name>'\n, then click refresh."
+        )
+
+    try:
+        build_model_list(set(get_available_ollama_models()))
+    except Exception as exc:
+        build_model_list(set())
+        set_model_warnings(f"Unable to retrieve installed models: {exc}")
+
+    async def handle_refresh_model_list(e):
+        refresh_models_btn.disabled = True
+        page.update()
+        try:
+            installed = await asyncio.to_thread(lambda: set(get_available_ollama_models()))
+            build_model_list(installed)
+        except Exception as exc:
+            set_model_warnings(f"Unable to retrieve installed models: {exc}")
+        finally:
+            refresh_models_btn.disabled = False
+            page.update()
+
+    refresh_models_btn = ft.IconButton(
+        icon=ft.Icons.REFRESH,
+        icon_size=18,
+        tooltip="Refresh model list",
+        on_click=  handle_refresh_model_list
+    )
+
+    model_info = ft.Icon(
+        ft.Icons.INFO_OUTLINE,
+        size = 18,
+        color = ft.Colors.GREY_100,
+        tooltip=make_pop_up(
+            "Install a model with:  ollama pull <model>\n"
+            "Then refresh the list.\n\n"
+            "Best choice (~8B, strongest at answering and citations):\n"
+            "    ollama pull qwen3.5:4b\n\n"
+            "Lite (~3B, for low-RAM machines):\n"
+            "    ollama pull qwen3.5:2b"
+        ),
+    )
+
+    model_row = ft.Row(
+        [
+            model_dropdown,
+            refresh_models_btn,
+            ft.Container(model_info, padding=9),
+            ft.Container(model_warning_icon, padding=9),
+        ],
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        alignment=ft.MainAxisAlignment.END,
+        spacing=6,
+        expand=True
+    )
+
+    footer_panel = ft.Container(
+        bgcolor="#222830", #"#282f39",
+        padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+        content=model_row,
+    )
+    
     # ---- Left panel: collection list ----
     collection_list = ft.ListView(expand=True, spacing=4)
     collection_status = ft.Text("", size=12, color=ft.Colors.RED_400)
@@ -183,43 +348,7 @@ def main(page: ft.Page):
         refresh_collection_list()
         set_file_section_title()
 
-    # ---- Left panel: LLM Selection ----
-        # Checked once at startup — a local HTTP call to Ollama, not the network.
-    # If Ollama isn't running yet, this just comes back empty and every
-    # option below is shown disabled rather than the app failing to launch.
-    installed_models = get_available_ollama_models()
-    model_options = []
-    default_model = None
-    for opt in installed_models:
-        if default_model is None:
-            default_model = opt
-        model_options.append(
-            ft.DropdownOption(
-                key=opt,
-                text=opt,
-            )
-        )
-
-    selected_model = {"value": default_model}
-
-    def handle_model_change(e):
-        selected_model["value"] = e.control.value
-
-    model_dropdown = ft.Dropdown(
-        label="Model",
-        value=default_model,
-        options=model_options,
-        border_color=ft.Colors.GREY_600,
-        width=280,
-    )
-    model_dropdown.on_change = handle_model_change
-
-    model_warning = ft.Text(
-        "No Ollama models detected — install one with 'ollama pull <model>' and restart the app."
-        if default_model is None else "",
-        size=12,
-        color=ft.Colors.RED_400,
-    )
+    
     # ---- Middle panel: files in the selected collection ----
     file_list = ft.ListView(expand=True, spacing=2)
     ingest_status = ft.Text("", italic=True, color=ft.Colors.GREY_600)
@@ -424,12 +553,8 @@ def main(page: ft.Page):
         middle_panel.visible = False
         left_panel.visible = True
         page.update()
-    # ---- Right panel: ask a question ----
-    question_field = ft.TextField(label="Ask about this collection", expand=True, border_color=ft.Colors.GREY_600)
-    answer_text = ft.Text(selectable=True, size=15)
-    sources_column = ft.Column(spacing=8)
-    loading_indicator = ft.ProgressRing(visible=False, width=18, height=18)
 
+    # ---- Right panel: ask a question ----
     async def handle_ask(e):
         slug = selected_slug["value"]
         if not slug:
@@ -491,7 +616,12 @@ def main(page: ft.Page):
             loading_indicator.visible = False
             page.update()
 
+    answer_text = ft.Text(selectable=True, size=15)
+    sources_column = ft.Column(spacing=8)
+    loading_indicator = ft.ProgressRing(visible=False, width=18, height=18)
+    question_field = ft.TextField(label="Ask about this collection", expand=True, border_color=ft.Colors.GREY_600, on_submit=handle_ask)
     file_section_title = ft.Text(f"Files", weight=ft.FontWeight.BOLD, size=16, overflow=ft.TextOverflow.ELLIPSIS, max_lines=1)
+    
     def set_file_section_title():
         slug = selected_slug["value"]
         if slug:
@@ -505,7 +635,7 @@ def main(page: ft.Page):
     # ---- Layout ----
     left_panel = ft.Container(
         width=240,
-        bgcolor="#282f39",
+        bgcolor="#1C2128", #"#282f39",
         padding=12,
         content=ft.Column([
             ft.Text("Collections", weight=ft.FontWeight.BOLD, size=16),
@@ -513,16 +643,13 @@ def main(page: ft.Page):
             ft.Divider(),
             collection_list,
             collection_warning,
-            ft.Divider(),
-            model_dropdown,
-            model_warning,
         ], expand=True),
     )
 
     middle_panel = ft.Container(
         width=240,
         visible=False,
-        bgcolor="#222830",
+        bgcolor="#20262e", #"#222830",
         padding=12,
         content=ft.Column([
             ft.Row([
@@ -538,7 +665,7 @@ def main(page: ft.Page):
 
     right_panel = ft.Container(
         expand=True,
-        bgcolor="#111418",
+        bgcolor="#1e242b",#"#111418",
         padding=12,
         content=ft.Column([
             ft.Row([question_field, ft.Button("Ask", on_click=handle_ask, bgcolor="#222830"), loading_indicator]),
@@ -551,8 +678,17 @@ def main(page: ft.Page):
         ], scroll=ft.ScrollMode.AUTO, expand=True),
     )
     page.padding = 0
-    page.add(ft.Row([left_panel, middle_panel, right_panel], expand=True, spacing=0))
+    page.add(
+        ft.Column(
+            [
+                ft.Row([left_panel, middle_panel, right_panel], expand=True, spacing=0),
+                footer_panel
+            ],
+            expand=True,
+            spacing=0,
+        )
+    )
     refresh_collection_list()
     
-recover_on_startup()
+reconcile_on_startup()
 ft.run(main)

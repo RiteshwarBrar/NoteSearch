@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import traceback
 from dotenv import load_dotenv
 from collections import Counter
 import ollama
@@ -11,6 +12,7 @@ from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_ollama import OllamaLLM
 from langchain_core.prompts import PromptTemplate
+import pyinstaller_imports  # noqa: F401
 
 load_dotenv()
 
@@ -21,6 +23,7 @@ CHUNK_OVERLAP = 300
 CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR")
 CHROMA_COLLECTION_NAME = os.getenv("CHROMA_COLLECTION_NAME")
 OLLAMA_MODEL = "mistral"
+DEFAULT_COLLECTION_NAME = "collection"
 
 # Three tiers offered in the UI's model picker. Chosen deliberately as models 
 # known for solid instruction-following at their parameter count.
@@ -328,35 +331,66 @@ def generate_answer(question: str, vectorstore=None, k: int = 5, persist_directo
 # UI integration points — called directly by app.py (Flet), each background-
 # threaded there. These just wire the pipeline above to a specific
 # collection's own directory instead of the global env-var settings.
+def _index_exists(collection_dir) -> bool:
+    """Check if a Chroma index exists in the given collection_dir."""
+    chroma_dir = Path(collection_dir) / "chroma_db"
+    return chroma_dir.is_dir() and any(chroma_dir.iterdir())
 
-def delete_pdf(filename, collection_dir) -> None:
-    """Delete a PDF and its associated Chroma store from a collection."""
-    vectorstore = Chroma(
-        collection_name="collection",
-        embedding_function=get_embedding_function(),
+def _open_vectorstore(collection_dir, collection_name: str | None = None) -> Chroma:
+    return Chroma(
+        collection_name=collection_name or DEFAULT_COLLECTION_NAME,
         persist_directory=str(Path(collection_dir) / "chroma_db"),
     )
-    ids = vectorstore.get(where={"filename": filename})["ids"]
-    if ids:
-        vectorstore.delete(ids=ids)
+
+def list_indexed_files(collection_dir, collection_name: str | None = None) -> set[str] | None:
+    if not _index_exists(collection_dir):
+        return set()
+    try:
+        data = _open_vectorstore(collection_dir, collection_name).get(include=["metadata"])
+        return {m["filename"] for m in (data["metadatas"] or [])
+                if m and m.get("filename")}
+    except Exception:
+        traceback.print_exc()
+        return None
+    
+def delete_pdf(filename, collection_dir, strict: bool = False) -> None:
+    """Delete a PDF and its associated Chroma store from a collection."""
+    if not _index_exists(collection_dir):
+        return
+    try:
+        store = _open_vectorstore(collection_dir)
+        ids = store.get(where={"filename": filename}, include=[])["ids"]
+        if ids:
+            store.delete(ids=ids)
+    except Exception:
+        traceback.print_exc()
+        if strict:
+            raise
+    
+    # vectorstore = Chroma(
+    #     collection_name=collection_name or DEFAULT_COLLECTION_NAME,
+    #     embedding_function=get_embedding_function(),
+    #     persist_directory=str(Path(collection_dir) / "chroma_db"),
+    # )
+    # ids = vectorstore.get(where={"filename": filename})["ids"]
+    # if ids:
+    #     vectorstore.delete(ids=ids)
 
 def ingest_pdf(pdf_path, collection_dir) -> None:
     """Process one PDF (load -> chunk -> embed) into collection_dir's
     own Chroma store, at collection_dir/chroma_db."""
-    delete_pdf(Path(pdf_path).name, collection_dir)
+    delete_pdf(Path(pdf_path).name, collection_dir, strict=True)
     documents = load_pdf_with_headings(str(pdf_path))
     chunks = chunk_documents(documents)
     persist_dir = str(Path(collection_dir) / "chroma_db")
-    build_vectorstore(chunks, persist_directory=persist_dir, collection_name="collection")
-
+    build_vectorstore(chunks, persist_directory=persist_dir, collection_name=DEFAULT_COLLECTION_NAME)
 
 def query_collection(question: str, collection_dir, k: int = 5, model: str = OLLAMA_MODEL) -> dict:
     """Answer a question scoped to one collection's Chroma store."""
     persist_dir = str(Path(collection_dir) / "chroma_db")
     return generate_answer(
-        question, k=k, persist_directory=persist_dir, collection_name="collection", model=model
+        question, k=k, persist_directory=persist_dir, collection_name=DEFAULT_COLLECTION_NAME, model=model
     )
-
 
 if __name__ == "__main__":
     documents = load_pdfs_from_directory(DATA_DIR)

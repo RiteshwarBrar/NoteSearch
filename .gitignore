@@ -10,9 +10,13 @@ data/
 vectorstore/
 HF/
 
+# Build folder (if you use PyInstaller or similar)
+build/
+dist/
+
 # Generated preview/debug output
 chunks_preview.txt
-first_page.txt
+improvements.txt
 
 #test files
 test_generation.py
