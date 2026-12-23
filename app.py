@@ -239,6 +239,17 @@ def main(page: ft.Page):
             refresh_models_btn.disabled = False
             page.update()
 
+    def set_busy(busy: bool) -> None:
+        generating["value"] = busy
+        stop_requested["value"] = False
+        question_field.disabled = busy
+        ask_btn.visible = not busy
+        stop_btn.visible = busy
+        back_btn.disabled = busy
+        model_dropdown.disabled = busy
+        refresh_models_btn.disabled = busy
+        refresh_collection_list()
+
     refresh_models_btn = ft.IconButton(
         icon=ft.Icons.REFRESH,
         icon_size=18,
@@ -295,6 +306,7 @@ def main(page: ft.Page):
                     on_click=lambda e, s=slug: select_collection(s),
                     trailing=ft.IconButton(
                         icon=ft.Icons.DELETE_OUTLINE,
+                        disabled=generating["value"],
                         on_click=lambda e, s=slug: handle_delete(s),
                     ),
                 )
@@ -303,6 +315,8 @@ def main(page: ft.Page):
         page.update()
 
     def handle_delete(slug: str):
+        if generating["value"]:
+            return
         with _status_lock:
             busy = any(i["slug"] == slug for i in pending_items.values())
         if busy:
@@ -524,6 +538,8 @@ def main(page: ft.Page):
     ], alignment=ft.MainAxisAlignment.CENTER,)
 
     def select_collection(slug: str):
+        if generating["value"]:
+            return
         selected_slug["value"] = slug
         left_panel.visible = False
         middle_panel.visible = True
@@ -597,7 +613,7 @@ def main(page: ft.Page):
         coll_dir = COLLECTIONS_DIR / slug
         model = selected_model["value"]
 
-        generating["value"] = True
+        set_busy(True)
         answer_text.value = ""
         sources_column.controls.clear()
         set_status(STATUS_SEARCHING)
@@ -605,15 +621,16 @@ def main(page: ft.Page):
         stream = query_collection(question, coll_dir, model=model)
 
         done = object()
-        answer, last_flush, sources = "", 0.0, []
+        answer, last_flush, sources, stopped = "", 0.0, [], False
         first_token = True
         try:
             while True:
                 event = await asyncio.to_thread(next, stream, done)
                 if event is done:
                     break
-                if selected_slug["value"] != slug:   # user switched collections
-                    return
+                if stop_requested["value"]:
+                    stopped = True
+                    break
                 if event["type"] == "token":
                     if first_token:
                         first_token = False
@@ -626,19 +643,41 @@ def main(page: ft.Page):
                         last_flush = now
                 else:
                     sources = event["sources"]
-            answer_text.value = answer.strip() or "The model returned an empty response."
-            set_status(STATUS_CITATIONS)
-            await render_sources(sources)            # only after the answer is complete
+            if stopped:
+                answer_text.value = (answer.strip() + "\n\n[Answer generation has been stopped]").strip()
+            else:
+                answer_text.value = answer.strip() or "The model returned an empty response."
+                set_status(STATUS_CITATIONS)
+                await render_sources(sources)            # only after the answer is complete
         except Exception as ex:
             answer_text.value = (answer + "\n\n" if answer else "") + f"Something went wrong: {ex}"
         finally:
-            generating["value"] = False
+            stream.close()
+            set_busy(False)
             set_status(None)
 
     question_field = ft.TextField(label="Ask about this collection", expand=True, border_color=ft.Colors.GREY_600, on_submit=handle_ask)
     answer_text = ft.Text(selectable=True, size=15)
     sources_column = ft.Column(spacing=8)
     generating = {"value": False}
+    stop_requested = {"value": False}
+
+    ask_btn = ft.IconButton(
+        icon=ft.Icons.ARROW_UPWARD,
+        tooltip="Ask",
+        bgcolor="#222830",
+        on_click=handle_ask,
+    )
+    stop_btn = ft.IconButton(
+        icon=ft.Icons.STOP,
+        tooltip="Stop generating",
+        bgcolor="#222830",
+        visible=False,
+        on_click=lambda e: stop_requested.update(value=True),
+    )
+    back_btn = ft.IconButton(icon=ft.Icons.ARROW_BACK,
+                            tooltip="Back to collections panel",
+                            on_click=handle_back)
     
     STATUS_SEARCHING = "Searching your documents..."
     STATUS_WRITING = "Formulating an answer..."
@@ -648,13 +687,20 @@ def main(page: ft.Page):
         "",
         size=12,
         italic=True,
-        color=ft.Colors.GREY_500,
-        visible=False,
+        color=ft.Colors.GREY_400
+    )
+
+    status_pill = ft.Container(
+        content=status_text,
+        padding=ft.Padding.symmetric(horizontal=12, vertical=4),
+        border_radius=20,
+        bgcolor="#1c2128",
+        visible=False
     )
 
     def set_status(message: str | None) -> None:
         status_text.value = message or ""
-        status_text.visible = bool(message)
+        status_pill.visible = bool(message)
         page.update()
     
     file_section_title = ft.Text(f"Files", weight=ft.FontWeight.BOLD, size=16, overflow=ft.TextOverflow.ELLIPSIS, max_lines=1)
@@ -690,7 +736,7 @@ def main(page: ft.Page):
         padding=12,
         content=ft.Column([
             ft.Row([
-            ft.IconButton(icon=ft.Icons.ARROW_BACK, tooltip="Back to collections panel", on_click=handle_back),
+            back_btn,
             file_section_title
             ]),
             add_pdf_btn,
@@ -705,9 +751,12 @@ def main(page: ft.Page):
         bgcolor="#1e242b",#"#111418",
         padding=12,
         content=ft.Column([
-            ft.Row([question_field, ft.Button("Ask", on_click=handle_ask, bgcolor="#222830", color=ft.Colors.GREY_400)]),
+            ft.Row([question_field, ask_btn, stop_btn]),
             ft.Divider(),
-            ft.Row([ft.Text("Answer", weight=ft.FontWeight.BOLD, size=13, color=ft.Colors.GREY_600), status_text]),
+            ft.Row(
+                [ft.Text("Answer", weight=ft.FontWeight.BOLD, size=13, color=ft.Colors.GREY_600), status_pill],
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,       
+            ),
             answer_text,
             ft.Divider(),
             ft.Text("Sources", weight=ft.FontWeight.BOLD, size=13, color=ft.Colors.GREY_600),

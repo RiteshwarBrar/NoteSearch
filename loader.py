@@ -301,7 +301,7 @@ def _chunks_to_sources(chunks) -> list[dict]:
         for c in chunks
     ]
 
-def generate_answer(question: str, vectorstore=None, k: int = 5, persist_directory: str = None, collection_name: str = None, model: str = OLLAMA_MODEL) -> dict:
+def generate_answer(question: str, vectorstore=None, k: int = 5, persist_directory: str = None, collection_name: str = None, model: str = OLLAMA_MODEL):
     """Full RAG step: retrieve top-k chunks for the question, build a
     grounded prompt with citation instructions, and send it to one of the LLMs
     running locally via Ollama.
