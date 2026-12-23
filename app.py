@@ -23,21 +23,9 @@ import platformdirs
 import uuid
 import asyncio
 import traceback
+import time
 
-from loader import ingest_pdf, delete_pdf, query_collection, get_available_ollama_models
-#   ingest_pdf(pdf_path, collection_dir) -> None
-#       Loads the PDF, chunks it, embeds via HuggingFace all-MiniLM-L6-v2,
-#       and persists into collection_dir/chroma_db.
-#
-#   query_collection(question, collection_dir, k=5, model="mistral") -> dict
-#       Retrieves top-k chunks from collection_dir/chroma_db, builds a
-#       cited prompt, and answers via Ollama (mistral). Returns:
-#       {"question": str, "answer": str,
-#        "sources": [{"filename", "page_number", "section_heading", "snippet"}, ...]}
-#
-#   MODEL_OPTIONS -> [{"id": "mistral", "label": "..."}, ...]
-#   get_available_ollama_models() -> set of installed model tags (e.g. {"mistral:latest"})
-#   is_model_available(model_id, installed) -> bool
+from loader import ingest_pdf, delete_pdf, query_collection, get_available_ollama_models #review last import
 
 
 APP_DIR = Path(platformdirs.user_data_dir("NoteSearch", appauthor=False))
@@ -555,7 +543,39 @@ def main(page: ft.Page):
         page.update()
 
     # ---- Right panel: ask a question ----
+
+    async def render_sources(sources: list[dict]) -> None:
+        """Helper for rendering cards for citations"""
+        sources_column.controls.clear()
+        cards=[]
+        for i, s in enumerate(sources, start=1):
+            heading = s.get("section_heading", "")
+            heading = "" if heading in ("", "Unknown", None) else f" ({heading})"
+            card = ft.Container(
+                content=ft.Column([
+                    ft.Text(f"{i}. {s.get('filename', 'Unknown')} — "
+                            f"pg.{s.get('page_number', '?')}{heading}",
+                            weight=ft.FontWeight.W_600),
+                    ft.Text(s.get("snippet", ""), italic=True, size=13,
+                            color=ft.Colors.GREY_700),
+                ]),
+                padding=8,
+                border=ft.Border.only(left=ft.BorderSide(2, ft.Colors.BLUE_GREY_200)),
+                opacity=0,
+                animate_opacity=ft.Animation(400, ft.AnimationCurve.EASE_IN_OUT),
+            )
+            cards.append(card)
+        sources_column.controls.extend(cards)
+        page.update()                      # mount them while still invisible
+        for card in cards:                 # staggered fade-in
+            card.opacity = 1
+            page.update()
+            await asyncio.sleep(0.10)
+
+
     async def handle_ask(e):
+        if generating["value"]:
+            return
         slug = selected_slug["value"]
         if not slug:
             answer_text.value = "Select a collection first."
@@ -577,49 +597,66 @@ def main(page: ft.Page):
         coll_dir = COLLECTIONS_DIR / slug
         model = selected_model["value"]
 
-        loading_indicator.visible = True
+        generating["value"] = True
         answer_text.value = ""
         sources_column.controls.clear()
-        page.update()
+        set_status(STATUS_SEARCHING)
 
+        stream = query_collection(question, coll_dir, model=model)
+
+        done = object()
+        answer, last_flush, sources = "", 0.0, []
+        first_token = True
         try:
-            result = await asyncio.to_thread(
-                query_collection, question, coll_dir, model=model
-            )
-            answer_text.value = result["answer"]
-            sources_column.controls.clear()
-            for i, s in enumerate(result.get("sources", []), start=1):
-                heading = s.get("section_heading", "")
-                if heading == "Unknown":
-                    heading = ""
+            while True:
+                event = await asyncio.to_thread(next, stream, done)
+                if event is done:
+                    break
+                if selected_slug["value"] != slug:   # user switched collections
+                    return
+                if event["type"] == "token":
+                    if first_token:
+                        first_token = False
+                        status_text.value = STATUS_WRITING
+                    answer += event["text"]
+                    now = time.monotonic()
+                    if now - last_flush >= 0.01:     # ~20 UI updates/sec max
+                        answer_text.value = answer + " ▌"
+                        page.update()
+                        last_flush = now
                 else:
-                    heading = f" ({heading})"
-                sources_column.controls.append(
-                    ft.Container(
-                        content=ft.Column([
-                            ft.Text(
-                                f"{i}. {s.get('filename', 'Unknown')} — "
-                                f"pg.{s.get('page_number', '?')}{heading}",
-                                weight=ft.FontWeight.W_600,
-                            ),
-                            ft.Text(s.get("snippet", ""), italic=True, size=13,
-                                    color=ft.Colors.GREY_700),
-                        ]),
-                        padding=8,
-                        border=ft.Border.only(left=ft.BorderSide(2, ft.Colors.BLUE_GREY_200)),
-                    )
-                )
+                    sources = event["sources"]
+            answer_text.value = answer.strip() or "The model returned an empty response."
+            set_status(STATUS_CITATIONS)
+            await render_sources(sources)            # only after the answer is complete
         except Exception as ex:
-            answer_text.value = f"Something went wrong: {ex}"
-            sources_column.controls.clear()
+            answer_text.value = (answer + "\n\n" if answer else "") + f"Something went wrong: {ex}"
         finally:
-            loading_indicator.visible = False
-            page.update()
+            generating["value"] = False
+            set_status(None)
 
+    question_field = ft.TextField(label="Ask about this collection", expand=True, border_color=ft.Colors.GREY_600, on_submit=handle_ask)
     answer_text = ft.Text(selectable=True, size=15)
     sources_column = ft.Column(spacing=8)
-    loading_indicator = ft.ProgressRing(visible=False, width=18, height=18)
-    question_field = ft.TextField(label="Ask about this collection", expand=True, border_color=ft.Colors.GREY_600, on_submit=handle_ask)
+    generating = {"value": False}
+    
+    STATUS_SEARCHING = "Searching your documents..."
+    STATUS_WRITING = "Formulating an answer..."
+    STATUS_CITATIONS = "Putting together citations..."
+
+    status_text = ft.Text(
+        "",
+        size=12,
+        italic=True,
+        color=ft.Colors.GREY_500,
+        visible=False,
+    )
+
+    def set_status(message: str | None) -> None:
+        status_text.value = message or ""
+        status_text.visible = bool(message)
+        page.update()
+    
     file_section_title = ft.Text(f"Files", weight=ft.FontWeight.BOLD, size=16, overflow=ft.TextOverflow.ELLIPSIS, max_lines=1)
     
     def set_file_section_title():
@@ -668,9 +705,9 @@ def main(page: ft.Page):
         bgcolor="#1e242b",#"#111418",
         padding=12,
         content=ft.Column([
-            ft.Row([question_field, ft.Button("Ask", on_click=handle_ask, bgcolor="#222830"), loading_indicator]),
+            ft.Row([question_field, ft.Button("Ask", on_click=handle_ask, bgcolor="#222830", color=ft.Colors.GREY_400)]),
             ft.Divider(),
-            ft.Text("Answer", weight=ft.FontWeight.BOLD, size=13, color=ft.Colors.GREY_600),
+            ft.Row([ft.Text("Answer", weight=ft.FontWeight.BOLD, size=13, color=ft.Colors.GREY_600), status_text]),
             answer_text,
             ft.Divider(),
             ft.Text("Sources", weight=ft.FontWeight.BOLD, size=13, color=ft.Colors.GREY_600),

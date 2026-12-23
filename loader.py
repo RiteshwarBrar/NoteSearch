@@ -290,42 +290,32 @@ def build_prompt(question: str, chunks) -> str:
     context = "\n\n---\n\n".join(context_blocks)
     return PROMPT_TEMPLATE.format(context=context, question=question)
 
+def _chunks_to_sources(chunks) -> list[dict]:
+    return [
+        {
+            "filename": c.metadata.get("filename"),
+            "page_number": c.metadata.get("page_number"),
+            "section_heading": c.metadata.get("section_heading"),
+            "snippet": c.page_content[:220].strip() + ("…" if len(c.page_content) > 220 else ""),
+        }
+        for c in chunks
+    ]
 
 def generate_answer(question: str, vectorstore=None, k: int = 5, persist_directory: str = None, collection_name: str = None, model: str = OLLAMA_MODEL) -> dict:
     """Full RAG step: retrieve top-k chunks for the question, build a
     grounded prompt with citation instructions, and send it to one of the LLMs
     running locally via Ollama.
  
-    Returns a dict:
-        {
-            "question": str,
-            "answer": str,           # the model's cited answer
-            "sources": list[dict],   # Filename, page_number, section_heading and snippet
-        }
+    Generator. Yields {"type": "token", "text": str} for each piece of the
+    answer, then one final {"type": "sources", "sources": [...]}.
     """
     chunks = query_chunks( question, vectorstore=vectorstore, k=k, persist_directory=persist_directory, collection_name=collection_name)
 
     prompt = build_prompt(question, chunks)
     llm = OllamaLLM(model=model)
-    answer = llm.invoke(prompt)
- 
-    sources = [
-        {
-            "filename": chunk.metadata.get("filename"),
-            "page_number": chunk.metadata.get("page_number"),
-            "section_heading": chunk.metadata.get("section_heading"),
-            "snippet": chunk.page_content[:220].strip() + (
-                "…" if len(chunk.page_content) > 220 else ""
-            ),
-        }
-        for chunk in chunks
-    ]
- 
-    return {
-        "question": question,
-        "answer": answer,
-        "sources": sources,
-    }
+    for token in llm.stream(prompt):
+        yield {"type": "token", "text": token}
+    yield {"type": "sources", "sources": _chunks_to_sources(chunks)}
 
 
 # UI integration points — called directly by app.py (Flet), each background-
