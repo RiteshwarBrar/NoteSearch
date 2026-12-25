@@ -261,20 +261,26 @@ def query_chunks(question: str, vectorstore=None, k: int = 5, persist_directory:
 
 PROMPT_TEMPLATE = PromptTemplate(
     input_variables=["context", "question"],
-    template="""You are a course assistant answering questions about literature texts.
-Answer the question using ONLY the context provided below. Do not use any
-outside knowledge. If the context does not contain enough information to
-answer, say so explicitly instead of guessing.
- 
-For every claim you make, cite the source it came from in this format:
-(filename, page N).
- 
-Context:
-{context}
- 
-Question: {question}
- 
-Answer (with inline citations after each claim):""",
+    template="""You are a course assistant helping a student understand literature texts.
+
+    Below are excerpts retrieved from the course readings. Some may be irrelevant to the question.
+
+    <context>
+    {context}
+    </context>
+
+    Question: {question}
+
+    Instructions:
+    - Use only the excerpts above, not outside knowledge.
+    - Consider every excerpt, and use all that help answer the question. Ignore the rest.
+    - Start with a direct answer in 1-2 sentences.
+    - Then explain it in 1-3 paragraphs, giving supporting details from the excerpts and how they connect to the question.
+    - If only one excerpt is relevant, keep the answer short. Do not pad it.
+    - After each claim, cite the filename and page shown on that excerpt, like this: (filename, page N).
+    - If the excerpts answer only part of the question, answer that part and state what is missing. If they answer none of it, say so.
+
+    Answer:""",
 )
  
 def build_prompt(question: str, chunks) -> str:
@@ -312,7 +318,7 @@ def generate_answer(question: str, vectorstore=None, k: int = 5, persist_directo
     chunks = query_chunks( question, vectorstore=vectorstore, k=k, persist_directory=persist_directory, collection_name=collection_name)
 
     prompt = build_prompt(question, chunks)
-    llm = OllamaLLM(model=model)
+    llm = OllamaLLM(model=model, temperature=0.1)
     for token in llm.stream(prompt):
         yield {"type": "token", "text": token}
     yield {"type": "sources", "sources": _chunks_to_sources(chunks)}

@@ -34,6 +34,20 @@ METADATA_FILE = APP_DIR / "collections.json"
 COLLECTIONS_DIR.mkdir(parents=True, exist_ok=True)
 MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
 
+PRIMARY_BG_COLOR = "#122056" # Left Panel and Footer #1C2128 EEEFFD
+SECONDARY_BG_COLOR = "#A6B9E3" # Right Panel #1e242b FAFAFD
+TERTIARY_BG_COLOR = "#1D2752" # Middle Panel #20262e
+
+PRIMARY_TEXT_COLOR = "#EEEFFD" #ft.Colors.GREY_600 EEEFFD
+SECONDARY_TEXT_COLOR = "#122056" #ft.Colors.WHITE 122056
+TERTIARY_TEXT_COLOR = ft.Colors.AMBER_400
+
+PRIMARY_ACCENT_COLOR = "#FAFAFD" #ft.Colors.WHITE 122056
+SECONDARY_ACCENT_COLOR = "#EEEFFD" #ft.Colors.GREY_600
+
+ALERT_TEXT_COLOR = ft.Colors.RED_400
+ALERT_ACCENT_COLOR = ft.Colors.RED_300
+
 _meta_lock = threading.RLock()  # for thread-safe metadata access
 
 # Local file/collection management — no database, just folders + a JSON index
@@ -170,10 +184,10 @@ def main(page: ft.Page):
             padding=12,
             decoration=ft.BoxDecoration(
                 border_radius=ft.BorderRadius.all(8),
-                bgcolor="#111418",
-                border=ft.Border.all(1, "#222830"),
+                bgcolor=TERTIARY_BG_COLOR,
+                border=ft.Border.all(1, PRIMARY_ACCENT_COLOR),
             ),
-            text_style=ft.TextStyle(size=12, color=ft.Colors.WHITE),
+            text_style=ft.TextStyle(size=12, color=PRIMARY_TEXT_COLOR),
         )
 
     selected_model = {"value": None}
@@ -181,12 +195,13 @@ def main(page: ft.Page):
     model_dropdown = ft.Dropdown(
         label="Model",
         options=[],
-        border_color=ft.Colors.GREY_600,
-        width=280,
+        border_color=PRIMARY_ACCENT_COLOR,
+        # height=30,
+        width=220,
         text_size=12,
-        label_style=ft.TextStyle(size=12),
+        label_style=ft.TextStyle(size=12, color=PRIMARY_TEXT_COLOR),
         dense=True,
-        content_padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+        # content_padding=ft.Padding.symmetric(horizontal=10, vertical=4)
     )
 
     model_dropdown.on_change = lambda e: selected_model.update(value = e.control.value)
@@ -194,16 +209,16 @@ def main(page: ft.Page):
     model_warning_icon = ft.Icon(
             ft.Icons.WARNING_AMBER_ROUNDED,
             size=18,
-            color=ft.Colors.GREY_600,
+            color=PRIMARY_ACCENT_COLOR,
             tooltip=make_pop_up("No model warnings"),
         )
 
     def set_model_warnings(message: str | None) -> None:
         if message:
-            model_warning_icon.color = ft.Colors.RED_400
+            model_warning_icon.color = ALERT_ACCENT_COLOR
             model_warning_icon.tooltip = make_pop_up(message)
         else:
-            model_warning_icon.color = ft.Colors.GREY_600
+            model_warning_icon.color = PRIMARY_ACCENT_COLOR
             model_warning_icon.tooltip = make_pop_up("No model warnings")
 
     def build_model_list(installed) -> None:
@@ -250,17 +265,17 @@ def main(page: ft.Page):
         refresh_models_btn.disabled = busy
         refresh_collection_list()
 
-    refresh_models_btn = ft.IconButton(
-        icon=ft.Icons.REFRESH,
-        icon_size=18,
-        tooltip="Refresh model list",
-        on_click=  handle_refresh_model_list
+    refresh_models_btn = ft.Container(
+        content=ft.Icon(ft.Icons.REFRESH, size=18, color=PRIMARY_ACCENT_COLOR),
+        tooltip=make_pop_up("Refresh model list"),
+        on_click= handle_refresh_model_list,
+        padding=ft.Padding.only(left=6),
     )
 
     model_info = ft.Icon(
         ft.Icons.INFO_OUTLINE,
         size = 18,
-        color = ft.Colors.GREY_100,
+        color=PRIMARY_ACCENT_COLOR,
         tooltip=make_pop_up(
             "Install a model with:  ollama pull <model>\n"
             "Then refresh the list.\n\n"
@@ -275,24 +290,18 @@ def main(page: ft.Page):
         [
             model_dropdown,
             refresh_models_btn,
-            ft.Container(model_info, padding=9),
-            ft.Container(model_warning_icon, padding=9),
+            model_info,
+            model_warning_icon,
         ],
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
-        alignment=ft.MainAxisAlignment.END,
+        # alignment=ft.MainAxisAlignment.END,
         spacing=6,
         expand=True
-    )
-
-    footer_panel = ft.Container(
-        bgcolor="#222830", #"#282f39",
-        padding=ft.Padding.symmetric(horizontal=12, vertical=8),
-        content=model_row,
     )
     
     # ---- Left panel: collection list ----
     collection_list = ft.ListView(expand=True, spacing=4)
-    collection_status = ft.Text("", size=12, color=ft.Colors.RED_400)
+    collection_status = ft.Text("", size=12, color=ALERT_TEXT_COLOR)
 
     def refresh_collection_list():
         rows = []
@@ -300,12 +309,14 @@ def main(page: ft.Page):
         for slug, info in meta.items():
             rows.append(
                 ft.ListTile(
-                    title=ft.Text(info["name"]),
-                    subtitle=ft.Text(f"{len(info['files'])} file(s)"),
+                    title=ft.Text(info["name"], size=14, color=PRIMARY_TEXT_COLOR),
+                    subtitle=ft.Text(f"{len(info['files'])} file(s)", size=14, color=PRIMARY_TEXT_COLOR),
                     selected=(slug == selected_slug["value"]),
                     on_click=lambda e, s=slug: select_collection(s),
                     trailing=ft.IconButton(
                         icon=ft.Icons.DELETE_OUTLINE,
+                        icon_size=16,
+                        icon_color=ALERT_TEXT_COLOR,
                         disabled=generating["value"],
                         on_click=lambda e, s=slug: handle_delete(s),
                     ),
@@ -335,8 +346,6 @@ def main(page: ft.Page):
         refresh_collection_list()
         set_file_section_title()
 
-    new_collection_field = ft.TextField(label="New collection name", expand=True, border_color=ft.Colors.GREY_600)
-
     def handle_create(e):
         name = new_collection_field.value.strip()
         if not name:
@@ -350,10 +359,34 @@ def main(page: ft.Page):
         refresh_collection_list()
         set_file_section_title()
 
+    new_collection_field = ft.TextField(
+                        label="Collection Name",
+                        expand=True,
+                        height=42,
+                        border_color=PRIMARY_ACCENT_COLOR,
+                        text_size=14,
+                        on_submit=handle_create,
+                        label_style=ft.TextStyle(size=14, color=PRIMARY_TEXT_COLOR),
+                    )
+    create_coll_btn = ft.Button(
+                        content=ft.Text(
+                            "Create Collection",
+                            size=14,
+                            color=SECONDARY_TEXT_COLOR,
+                            ),
+                        style=ft.ButtonStyle(
+                            shape=ft.RoundedRectangleBorder(radius=10),
+                            bgcolor={
+                                ft.ControlState.DEFAULT: SECONDARY_ACCENT_COLOR
+                            }
+                        ),
+                        on_click=handle_create,
+                        expand=True,
+                    )
     
     # ---- Middle panel: files in the selected collection ----
     file_list = ft.ListView(expand=True, spacing=2)
-    ingest_status = ft.Text("", italic=True, color=ft.Colors.GREY_600)
+    ingest_status = ft.Text("", italic=True, color=PRIMARY_TEXT_COLOR)
     ingestion_warning = ft.Container(visible=False, content=ingest_status)
     collection_warning = ft.Container(visible=False, content=collection_status)
     file_picker = ft.FilePicker()
@@ -386,18 +419,20 @@ def main(page: ft.Page):
 
     def make_file_row(slug: str, fname: str, info: dict):
         status = info.get("status", "failed")
-        colors = {"queued": ft.Colors.GREY_600, "processing": ft.Colors.AMBER_400,
-              "done": ft.Colors.GREEN_400, "failed": ft.Colors.RED_400}
+        colors = {"queued": PRIMARY_TEXT_COLOR, "processing": ft.Colors.AMBER_400,
+              "done": ft.Colors.GREEN_400, "failed": ALERT_TEXT_COLOR}
         
         cancel_btn = ft.IconButton(
             icon=ft.Icons.CLOSE,
             icon_size=16,
+            icon_color=PRIMARY_ACCENT_COLOR,
             tooltip="Remove from queue",
             on_click=lambda e, s=slug, f=fname: handle_cancel(s, f),
         )
         delete_btn = ft.IconButton(
             icon=ft.Icons.DELETE_OUTLINE,
             icon_size=16,
+            icon_color=PRIMARY_ACCENT_COLOR,
             tooltip="Delete from collection",
             disabled=(status == "processing"),
             on_click=lambda e, s=slug, f=fname: page.run_task(handle_remove_file,s, f),
@@ -407,13 +442,13 @@ def main(page: ft.Page):
         status_text = ft.Text(status, color=colors.get(status), size=12, tooltip=info.get("error")) if status != "done" else ft.Icon(ft.Icons.CHECK, color=colors.get(status), size=16)
 
         row = ft.Row(
-            [ft.Text(fname, expand=True), status_text, action_button],
+            [ft.Text(fname, expand=True, color=PRIMARY_TEXT_COLOR), status_text, action_button],
             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
         )
         return ft.Container(
             content=row,
-            bgcolor="#282f39",
-            border=ft.Border.all(1, "#282f39"),
+            # bgcolor=SECONDARY_ACCENT_COLOR,
+            border=ft.Border.all(1, PRIMARY_ACCENT_COLOR),
             border_radius=6,
             padding=10,
         )
@@ -532,10 +567,19 @@ def main(page: ft.Page):
         ft.Button(
             "Add PDFs",
             icon=ft.Icons.UPLOAD_FILE,
-            bgcolor="#111418",
-            color=ft.Colors.WHITE,
-            on_click=handle_pick_files,)
-    ], alignment=ft.MainAxisAlignment.CENTER,)
+            color=SECONDARY_TEXT_COLOR,
+            style=ft.ButtonStyle(
+                    shape=ft.RoundedRectangleBorder(radius=10),
+                    bgcolor={
+                        ft.ControlState.DEFAULT: SECONDARY_ACCENT_COLOR,
+                        ft.ControlState.HOVERED: PRIMARY_ACCENT_COLOR,
+                    },
+            ),
+            on_click=handle_pick_files,
+        )
+    ],
+    alignment=ft.MainAxisAlignment.CENTER,
+    )
 
     def select_collection(slug: str):
         if generating["value"]:
@@ -573,10 +617,10 @@ def main(page: ft.Page):
                             f"pg.{s.get('page_number', '?')}{heading}",
                             weight=ft.FontWeight.W_600),
                     ft.Text(s.get("snippet", ""), italic=True, size=13,
-                            color=ft.Colors.GREY_700),
+                            color=PRIMARY_TEXT_COLOR),
                 ]),
                 padding=8,
-                border=ft.Border.only(left=ft.BorderSide(2, ft.Colors.BLUE_GREY_200)),
+                border=ft.Border.only(left=ft.BorderSide(1, SECONDARY_ACCENT_COLOR)),
                 opacity=0,
                 animate_opacity=ft.Animation(400, ft.AnimationCurve.EASE_IN_OUT),
             )
@@ -618,7 +662,7 @@ def main(page: ft.Page):
         sources_column.controls.clear()
         set_status(STATUS_SEARCHING)
 
-        stream = query_collection(question, coll_dir, model=model)
+        stream = query_collection(question, coll_dir, model=model, k=8)
 
         done = object()
         answer, last_flush, sources, stopped = "", 0.0, [], False
@@ -656,27 +700,42 @@ def main(page: ft.Page):
             set_busy(False)
             set_status(None)
 
-    question_field = ft.TextField(label="Ask about this collection", expand=True, border_color=ft.Colors.GREY_600, on_submit=handle_ask)
+    question_field = ft.TextField(label="Ask about this collection...", expand=True, border_color=SECONDARY_TEXT_COLOR, label_style=ft.TextStyle(size=14, color=SECONDARY_TEXT_COLOR), on_submit=handle_ask)
     answer_text = ft.Text(selectable=True, size=15)
     sources_column = ft.Column(spacing=8)
     generating = {"value": False}
     stop_requested = {"value": False}
 
-    ask_btn = ft.IconButton(
-        icon=ft.Icons.ARROW_UPWARD,
-        tooltip="Ask",
-        bgcolor="#222830",
+    ask_btn = ft.Button(
+        content=ft.Text(
+            "Send",
+            size=16,
+            color=SECONDARY_TEXT_COLOR,
+        ),
+        style=ft.ButtonStyle(
+            shape=ft.RoundedRectangleBorder(radius=10)
+        ),
+        tooltip="Ask question",
+        bgcolor=SECONDARY_ACCENT_COLOR,
         on_click=handle_ask,
     )
     stop_btn = ft.IconButton(
         icon=ft.Icons.STOP,
+        icon_size=16,
+        width=32,
+        height=32,
+        icon_color=ALERT_ACCENT_COLOR,
         tooltip="Stop generating",
-        bgcolor="#222830",
+        bgcolor=SECONDARY_ACCENT_COLOR,
+        style=ft.ButtonStyle(
+            side=ft.BorderSide(width=1, color=ALERT_ACCENT_COLOR),
+        ),
         visible=False,
         on_click=lambda e: stop_requested.update(value=True),
     )
     back_btn = ft.IconButton(icon=ft.Icons.ARROW_BACK,
                             tooltip="Back to collections panel",
+                            icon_color=SECONDARY_ACCENT_COLOR,
                             on_click=handle_back)
     
     STATUS_SEARCHING = "Searching your documents..."
@@ -687,14 +746,14 @@ def main(page: ft.Page):
         "",
         size=12,
         italic=True,
-        color=ft.Colors.GREY_400
+        color=SECONDARY_TEXT_COLOR,
     )
 
     status_pill = ft.Container(
         content=status_text,
         padding=ft.Padding.symmetric(horizontal=12, vertical=4),
         border_radius=20,
-        bgcolor="#1c2128",
+        bgcolor=SECONDARY_BG_COLOR,
         visible=False
     )
 
@@ -703,27 +762,53 @@ def main(page: ft.Page):
         status_pill.visible = bool(message)
         page.update()
     
-    file_section_title = ft.Text(f"Files", weight=ft.FontWeight.BOLD, size=16, overflow=ft.TextOverflow.ELLIPSIS, max_lines=1)
-    
+    file_section_title = ft.Text("Files", size=16, overflow=ft.TextOverflow.ELLIPSIS, max_lines=1, color=PRIMARY_TEXT_COLOR)
+    chat_section_title = ft.Text("Chat", weight=ft.FontWeight.BOLD, size=16, overflow=ft.TextOverflow.ELLIPSIS, max_lines=1, color=SECONDARY_TEXT_COLOR)
+    footer_selected_coll = ft.Text("Collection: Not selected", size=12, overflow=ft.TextOverflow.ELLIPSIS, max_lines=1, color=PRIMARY_TEXT_COLOR)
+
     def set_file_section_title():
         slug = selected_slug["value"]
         if slug:
             meta = load_metadata()
             name = meta[slug]["name"]
             file_section_title.value = f"Files for {name}"
+            chat_section_title.value = f"Chat: {name}"
+            footer_selected_coll.value = f"Collection: {name}"
         else:
             file_section_title.value = "Files"
+            chat_section_title.value = "Chat"
+            footer_selected_coll.value = "Collection: Not selected"
         page.update()
+
+     # ---- Footer ----   
+    footer_panel = ft.Container(
+        bgcolor=PRIMARY_BG_COLOR,
+        padding=ft.Padding.symmetric(horizontal=24, vertical=12),
+        border=ft.Border.only(top=ft.BorderSide(1, SECONDARY_ACCENT_COLOR)),
+        content=ft.Row(
+                [model_row, footer_selected_coll],
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+        )
+    )
 
     # ---- Layout ----
     left_panel = ft.Container(
         width=240,
-        bgcolor="#1C2128", #"#282f39",
+        bgcolor=PRIMARY_BG_COLOR,
         padding=12,
+        border=ft.Border.only(right=ft.BorderSide(1, SECONDARY_ACCENT_COLOR)),
         content=ft.Column([
-            ft.Text("Collections", weight=ft.FontWeight.BOLD, size=16),
-            ft.Row([new_collection_field, ft.IconButton(icon=ft.Icons.ADD, on_click=handle_create)]),
+            ft.Column(
+                controls=[
+                    ft.Text("New Collection", size=16, color=PRIMARY_ACCENT_COLOR),
+                    new_collection_field,
+                    create_coll_btn,
+                ],
+                width=220,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            ),
             ft.Divider(),
+            ft.Text("Your Collections", size=16, color=PRIMARY_TEXT_COLOR),
             collection_list,
             collection_warning,
         ], expand=True),
@@ -732,14 +817,15 @@ def main(page: ft.Page):
     middle_panel = ft.Container(
         width=240,
         visible=False,
-        bgcolor="#20262e", #"#222830",
+        bgcolor=TERTIARY_BG_COLOR,
         padding=12,
+        border=ft.Border.only(right=ft.BorderSide(1, SECONDARY_ACCENT_COLOR)),
         content=ft.Column([
             ft.Row([
             back_btn,
             file_section_title
             ]),
-            add_pdf_btn,
+            add_pdf_btn, #TO-DO Expand the button to fit width
             ingestion_warning,
             ft.Divider(),
             file_list,
@@ -748,19 +834,25 @@ def main(page: ft.Page):
 
     right_panel = ft.Container(
         expand=True,
-        bgcolor="#1e242b",#"#111418",
+        bgcolor=SECONDARY_BG_COLOR,
         padding=12,
         content=ft.Column([
-            ft.Row([question_field, ask_btn, stop_btn]),
-            ft.Divider(),
+            ft.Container(
+                content=chat_section_title, #TO-DO: Make it stretch and fit the right panel
+                border=ft.Border.only(bottom=ft.BorderSide(1, SECONDARY_ACCENT_COLOR)),
+            ),
             ft.Row(
-                [ft.Text("Answer", weight=ft.FontWeight.BOLD, size=13, color=ft.Colors.GREY_600), status_pill],
+                [ft.Text("Answer", size=14, color=PRIMARY_TEXT_COLOR), status_pill],
                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,       
             ),
             answer_text,
             ft.Divider(),
-            ft.Text("Sources", weight=ft.FontWeight.BOLD, size=13, color=ft.Colors.GREY_600),
+            ft.Text("Sources", size=14, color=PRIMARY_TEXT_COLOR),
             sources_column,
+            ft.Row(
+                height=42,
+                vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+                controls=[question_field, ask_btn, stop_btn]),
         ], scroll=ft.ScrollMode.AUTO, expand=True),
     )
     page.padding = 0
