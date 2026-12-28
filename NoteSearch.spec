@@ -32,7 +32,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    version='C:/Users/rbrar/AppData/Local/Temp/dd1f1539-d928-4058-b89c-1c4b8b83871d',
+    version='C:/Users/rbrar/AppData/Local/Temp/78f089bc-2ff9-4ca1-9358-68bf1875c2c5',
 )
 coll = COLLECT(
     exe,

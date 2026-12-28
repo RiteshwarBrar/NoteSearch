@@ -34,20 +34,6 @@ METADATA_FILE = APP_DIR / "collections.json"
 COLLECTIONS_DIR.mkdir(parents=True, exist_ok=True)
 MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
 
-PRIMARY_BG_COLOR = "#122056" # Left Panel and Footer #1C2128 EEEFFD
-SECONDARY_BG_COLOR = "#A6B9E3" # Right Panel #1e242b FAFAFD
-TERTIARY_BG_COLOR = "#1D2752" # Middle Panel #20262e
-
-PRIMARY_TEXT_COLOR = "#EEEFFD" #ft.Colors.GREY_600 EEEFFD
-SECONDARY_TEXT_COLOR = "#122056" #ft.Colors.WHITE 122056
-TERTIARY_TEXT_COLOR = ft.Colors.AMBER_400
-
-PRIMARY_ACCENT_COLOR = "#FAFAFD" #ft.Colors.WHITE 122056
-SECONDARY_ACCENT_COLOR = "#EEEFFD" #ft.Colors.GREY_600
-
-ALERT_TEXT_COLOR = ft.Colors.RED_400
-ALERT_ACCENT_COLOR = ft.Colors.RED_300
-
 _meta_lock = threading.RLock()  # for thread-safe metadata access
 
 # Local file/collection management — no database, just folders + a JSON index
@@ -166,300 +152,226 @@ def reconcile_on_startup():
         save_metadata(meta)
 
 # ------------------------------- UI --------------------------------------
+ACCENT, ACCENT_SOFT = "#2448C7", "#E6EBFB"
+TEXT, MUTED = "#171A21", "#525968"
+LINE, FIELD_LINE = "#DFE2E8", "#C9CED8"
+PANEL, WHITE, DANGER = "#F3F4F7", "#FFFFFF", "#B3261E"
+
+
 def main(page: ft.Page):
     page.title = "NoteSearch"
-    page.window.width = 900
-    page.window.height = 640
+    page.window.width, page.window.height = 1100, 640
+    page.window.min_width, page.window.min_height = 960, 640
     page.padding = 0
+    page.bgcolor = WHITE
+    page.theme_mode = ft.ThemeMode.LIGHT
+    page.theme = ft.Theme(color_scheme_seed=ACCENT, font_family="Segoe UI")
 
-    selected_slug = {"value": None}  # simple mutable holder for closures
-    # ---- Footer: LLM Selection ----
-        
-    # Checked once at startup — a local HTTP call to Ollama, not the network.
-    # If Ollama isn't running yet, this just comes back empty and every
-    # option below is shown disabled rather than the app failing to launch.
-    def make_pop_up(text: str) -> ft.Tooltip:
-        return ft.Tooltip(
-            message=text,
-            padding=12,
-            decoration=ft.BoxDecoration(
-                border_radius=ft.BorderRadius.all(8),
-                bgcolor=TERTIARY_BG_COLOR,
-                border=ft.Border.all(1, PRIMARY_ACCENT_COLOR),
-            ),
-            text_style=ft.TextStyle(size=12, color=PRIMARY_TEXT_COLOR),
-        )
-
+    selected_slug = {"value": None}
     selected_model = {"value": None}
+    generating = {"value": False}
+    stop_requested = {"value": False}
+    pending_items = {}
+    ingest_queue = asyncio.Queue()
+    _status_lock = threading.Lock()
 
+    rounded = ft.RoundedRectangleBorder(radius=8)
+    primary = ft.ButtonStyle(bgcolor=ACCENT, color=WHITE, shape=rounded)
+
+    def heading(text, size=18, color=TEXT):
+        return ft.Text(text, size=size, color=color, weight=ft.FontWeight.W_600,
+                       max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
+
+    def notice():
+        return ft.Text("", size=12, color=DANGER, visible=False)
+
+    def show(label, message=""):
+        label.value, label.visible = message, bool(message)
+        page.update()
+
+    collection_warning, ingestion_warning = notice(), notice()
+
+    # ---- Footer: model picker ----
     model_dropdown = ft.Dropdown(
-        label="Model",
-        options=[],
-        border_color=PRIMARY_ACCENT_COLOR,
-        # height=30,
-        width=220,
-        text_size=12,
-        label_style=ft.TextStyle(size=12, color=PRIMARY_TEXT_COLOR),
-        dense=True,
-        # content_padding=ft.Padding.symmetric(horizontal=10, vertical=4)
+        width=240, dense=True, text_size=13, options=[], hint_text="No model",
+        border_color=FIELD_LINE, border_radius=8, filled=True, fill_color=WHITE,
+        on_select=lambda e: selected_model.update(value=e.control.value),
     )
+    model_warning = ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, size=18, color=DANGER, visible=False)
 
-    model_dropdown.on_change = lambda e: selected_model.update(value = e.control.value)
+    def set_model_warning(message=None):
+        model_warning.tooltip, model_warning.visible = message, bool(message)
 
-    model_warning_icon = ft.Icon(
-            ft.Icons.WARNING_AMBER_ROUNDED,
-            size=18,
-            color=PRIMARY_ACCENT_COLOR,
-            tooltip=make_pop_up("No model warnings"),
-        )
-
-    def set_model_warnings(message: str | None) -> None:
-        if message:
-            model_warning_icon.color = ALERT_ACCENT_COLOR
-            model_warning_icon.tooltip = make_pop_up(message)
-        else:
-            model_warning_icon.color = PRIMARY_ACCENT_COLOR
-            model_warning_icon.tooltip = make_pop_up("No model warnings")
-
-    def build_model_list(installed) -> None:
-        """Build/Rebuild the list of installed models while
-        keeping the current selection if it's still installed."""
+    def build_model_list(installed):
         tags = sorted(installed)
-        model_dropdown.options = [ft.DropdownOption(key=name, text=name) for name in tags]
-        current = selected_model["value"]
-        if current not in tags:
-            current = tags[0] if tags else None
-        selected_model["value"] = current
-        model_dropdown.value = current
-        set_model_warnings(
-            None if tags else
-            "No models detected.\n Make sure Ollama is running, install a model with \n'ollama pull <model_name>'\n, then click refresh."
-        )
+        model_dropdown.options = [ft.DropdownOption(key=t, text=t) for t in tags]
+        if selected_model["value"] not in tags:
+            selected_model["value"] = tags[0] if tags else None
+        model_dropdown.value = selected_model["value"]
+        set_model_warning(None if tags else
+            "No models detected. Start Ollama, run 'ollama pull <model>', then refresh.")
 
     try:
-        build_model_list(set(get_available_ollama_models()))
+        build_model_list(get_available_ollama_models())
     except Exception as exc:
-        build_model_list(set())
-        set_model_warnings(f"Unable to retrieve installed models: {exc}")
+        set_model_warning(f"Unable to retrieve installed models: {exc}")
 
-    async def handle_refresh_model_list(e):
-        refresh_models_btn.disabled = True
+    async def handle_refresh_models(e):
+        refresh_btn.disabled = True
         page.update()
         try:
-            installed = await asyncio.to_thread(lambda: set(get_available_ollama_models()))
-            build_model_list(installed)
+            build_model_list(await asyncio.to_thread(get_available_ollama_models))
         except Exception as exc:
-            set_model_warnings(f"Unable to retrieve installed models: {exc}")
+            set_model_warning(f"Unable to retrieve installed models: {exc}")
         finally:
-            refresh_models_btn.disabled = False
+            refresh_btn.disabled = False
             page.update()
 
-    def set_busy(busy: bool) -> None:
-        generating["value"] = busy
-        stop_requested["value"] = False
-        question_field.disabled = busy
-        ask_btn.visible = not busy
-        stop_btn.visible = busy
-        back_btn.disabled = busy
-        model_dropdown.disabled = busy
-        refresh_models_btn.disabled = busy
-        refresh_collection_list()
+    refresh_btn = ft.IconButton(ft.Icons.REFRESH, icon_size=18, icon_color=MUTED,
+                                tooltip="Refresh model list", on_click=handle_refresh_models)
+    model_info = ft.Icon(ft.Icons.INFO_OUTLINE, size=18, color=MUTED, tooltip=(
+        "Install a model with: ollama pull <model>, then refresh.\n"
+        "Best option: qwen3.5:4b\nLow-RAM choice: qwen3.5:2b"))
 
-    refresh_models_btn = ft.Container(
-        content=ft.Icon(ft.Icons.REFRESH, size=18, color=PRIMARY_ACCENT_COLOR),
-        tooltip=make_pop_up("Refresh model list"),
-        on_click= handle_refresh_model_list,
-        padding=ft.Padding.only(left=6),
-    )
-
-    model_info = ft.Icon(
-        ft.Icons.INFO_OUTLINE,
-        size = 18,
-        color=PRIMARY_ACCENT_COLOR,
-        tooltip=make_pop_up(
-            "Install a model with:  ollama pull <model>\n"
-            "Then refresh the list.\n\n"
-            "Best choice (~8B, strongest at answering and citations):\n"
-            "    ollama pull qwen3.5:4b\n\n"
-            "Lite (~3B, for low-RAM machines):\n"
-            "    ollama pull qwen3.5:2b"
-        ),
-    )
-
-    model_row = ft.Row(
-        [
-            model_dropdown,
-            refresh_models_btn,
-            model_info,
-            model_warning_icon,
-        ],
-        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-        # alignment=ft.MainAxisAlignment.END,
-        spacing=6,
-        expand=True
-    )
-    
-    # ---- Left panel: collection list ----
-    collection_list = ft.ListView(expand=True, spacing=4)
-    collection_status = ft.Text("", size=12, color=ALERT_TEXT_COLOR)
+    # ---- Collections ----
+    collection_list = ft.ListView(expand=True, spacing=6)
 
     def refresh_collection_list():
-        rows = []
-        meta = load_metadata()
-        for slug, info in meta.items():
-            rows.append(
-                ft.ListTile(
-                    title=ft.Text(info["name"], size=14, color=PRIMARY_TEXT_COLOR),
-                    subtitle=ft.Text(f"{len(info['files'])} file(s)", size=14, color=PRIMARY_TEXT_COLOR),
-                    selected=(slug == selected_slug["value"]),
-                    on_click=lambda e, s=slug: select_collection(s),
-                    trailing=ft.IconButton(
-                        icon=ft.Icons.DELETE_OUTLINE,
-                        icon_size=16,
-                        icon_color=ALERT_TEXT_COLOR,
-                        disabled=generating["value"],
-                        on_click=lambda e, s=slug: handle_delete(s),
-                    ),
-                )
+        collection_list.controls = [
+            ft.Container(
+                border_radius=8, padding=ft.Padding.only(left=12, right=4),
+                bgcolor=ACCENT_SOFT if slug == selected_slug["value"] else WHITE,
+                border=ft.Border.all(1, ACCENT if slug == selected_slug["value"] else LINE),
+                on_click=lambda e, s=slug: select_collection(s),
+                content=ft.Row([
+                    ft.Column([
+                        ft.Text(info["name"], color=TEXT, weight=ft.FontWeight.W_500),
+                        ft.Text(f"{len(info['files'])} file(s)", size=12, color=MUTED),
+                    ], spacing=0, expand=True),
+                    ft.IconButton(ft.Icons.DELETE_OUTLINE, icon_size=16, icon_color=MUTED,
+                                  tooltip="Delete collection", disabled=generating["value"],
+                                  on_click=lambda e, s=slug: handle_delete(s)),
+                ]),
             )
-        collection_list.controls = rows
+            for slug, info in load_metadata().items()
+        ]
         page.update()
 
-    def handle_delete(slug: str):
+    def set_titles():
+        slug = selected_slug["value"]
+        name = load_metadata()[slug]["name"] if slug else None
+        files_title.value = f"Files for {name}" if name else "Files"
+        chat_title.value = f"Chat · {name}" if name else "Chat"
+        footer_collection.value = f"Collection: {name or 'Not selected'}"
+        page.update()
+
+    def clear_chat():
+        question_bubble.visible = False
+        answer_text.value = ""
+        sources_row.controls.clear()
+
+    def handle_create(e):
+        name = (name_field.value or "").strip()
+        if not name:
+            return
+        if not create_collection(name):
+            name_field.error = "A collection with that name already exists"
+        else:
+            name_field.value, name_field.error = "", None
+        refresh_collection_list()
+
+    def handle_delete(slug):
         if generating["value"]:
             return
         with _status_lock:
             busy = any(i["slug"] == slug for i in pending_items.values())
         if busy:
-            collection_status.value = f"Cannot delete collection '{slug}' while files are being ingested."
-            collection_warning.visible = True
-            page.update()
+            show(collection_warning, "Wait for ingestion to finish before deleting this collection.")
             return
-        collection_status.value = ""
-        collection_warning.visible = False
+        show(collection_warning)
         delete_collection(slug)
         if selected_slug["value"] == slug:
             selected_slug["value"] = None
-            file_list.controls.clear()
-            answer_text.value = ""
-            sources_column.controls.clear()
+            clear_chat()
         refresh_collection_list()
-        set_file_section_title()
+        set_titles()
 
-    def handle_create(e):
-        name = new_collection_field.value.strip()
-        if not name:
+    def select_collection(slug):
+        if generating["value"]:
             return
-        if not create_collection(name):
-            new_collection_field.error_text = "A collection with that name already exists"
-            page.update()
-            return
-        new_collection_field.value = ""
-        new_collection_field.error_text = None
+        selected_slug["value"] = slug
+        collections_view.visible, files_view.visible = False, True
+        clear_chat()
+        show(ingestion_warning)
+        show(collection_warning)
+        refresh_file_list()
         refresh_collection_list()
-        set_file_section_title()
+        set_titles()
 
-    new_collection_field = ft.TextField(
-                        label="Collection Name",
-                        expand=True,
-                        height=42,
-                        border_color=PRIMARY_ACCENT_COLOR,
-                        text_size=14,
-                        on_submit=handle_create,
-                        label_style=ft.TextStyle(size=14, color=PRIMARY_TEXT_COLOR),
-                    )
-    create_coll_btn = ft.Button(
-                        content=ft.Text(
-                            "Create Collection",
-                            size=14,
-                            color=SECONDARY_TEXT_COLOR,
-                            ),
-                        style=ft.ButtonStyle(
-                            shape=ft.RoundedRectangleBorder(radius=10),
-                            bgcolor={
-                                ft.ControlState.DEFAULT: SECONDARY_ACCENT_COLOR
-                            }
-                        ),
-                        on_click=handle_create,
-                        expand=True,
-                    )
-    
-    # ---- Middle panel: files in the selected collection ----
-    file_list = ft.ListView(expand=True, spacing=2)
-    ingest_status = ft.Text("", italic=True, color=PRIMARY_TEXT_COLOR)
-    ingestion_warning = ft.Container(visible=False, content=ingest_status)
-    collection_warning = ft.Container(visible=False, content=collection_status)
+    def handle_back(e):
+        collections_view.visible, files_view.visible = True, False
+        page.update()
+
+    # ---- Files ----
+    file_list = ft.ListView(expand=True, spacing=6)
     file_picker = ft.FilePicker()
     page.services.append(file_picker)
 
-    ingest_queue = asyncio.Queue()
-    pending_items = {}
-    _status_lock = threading.Lock()  # for thread-safe status updates
-
-    def remove_file_entry(slug: str, filename: str):
-        with _meta_lock:
-            meta = load_metadata()
-            meta.get(slug, {}).get("files", {}).pop(filename, None)
-            save_metadata(meta)
-
-    def handle_cancel(slug: str, fname: str):
+    def handle_cancel(slug, fname):
         with _status_lock:
-            target = next(
-                (iid for iid, item in pending_items.items()
-                if item["slug"] == slug and item["pdf_path"].name == fname and item["status"] == "queued"),
-                None,
-            )
+            target = next((k for k, i in pending_items.items() if i["slug"] == slug
+                           and i["pdf_path"].name == fname and i["status"] == "queued"), None)
             if target is None:
                 return
             pending_items.pop(target)
         (COLLECTIONS_DIR / slug / "source_pdfs" / fname).unlink(missing_ok=True)
-        remove_file_entry(slug, fname)
+        with _meta_lock:
+            meta = load_metadata()
+            meta.get(slug, {}).get("files", {}).pop(fname, None)
+            save_metadata(meta)
         refresh_file_list()
         refresh_collection_list()
 
-    def make_file_row(slug: str, fname: str, info: dict):
+    async def handle_remove_file(slug, fname):
+        with _status_lock:
+            busy = any(i["slug"] == slug and i["pdf_path"].name == fname
+                       for i in pending_items.values())
+        if busy:
+            show(ingestion_warning, f"'{fname}' is still being processed. Try again when it's done.")
+            return
+        try:
+            await asyncio.to_thread(remove_file_from_collection, slug, fname)
+        except Exception as ex:
+            show(ingestion_warning, f"Couldn't remove '{fname}': {ex}")
+            return
+        show(ingestion_warning)
+        refresh_file_list()
+        refresh_collection_list()
+
+    def make_file_row(slug, fname, info):
         status = info.get("status", "failed")
-        colors = {"queued": PRIMARY_TEXT_COLOR, "processing": ft.Colors.AMBER_400,
-              "done": ft.Colors.GREEN_400, "failed": ALERT_TEXT_COLOR}
-        
-        cancel_btn = ft.IconButton(
-            icon=ft.Icons.CLOSE,
-            icon_size=16,
-            icon_color=PRIMARY_ACCENT_COLOR,
-            tooltip="Remove from queue",
-            on_click=lambda e, s=slug, f=fname: handle_cancel(s, f),
-        )
-        delete_btn = ft.IconButton(
-            icon=ft.Icons.DELETE_OUTLINE,
-            icon_size=16,
-            icon_color=PRIMARY_ACCENT_COLOR,
-            tooltip="Delete from collection",
-            disabled=(status == "processing"),
-            on_click=lambda e, s=slug, f=fname: page.run_task(handle_remove_file,s, f),
-        )
-        action_button = cancel_btn if status == "queued" else delete_btn
-
-        status_text = ft.Text(status, color=colors.get(status), size=12, tooltip=info.get("error")) if status != "done" else ft.Icon(ft.Icons.CHECK, color=colors.get(status), size=16)
-
-        row = ft.Row(
-            [ft.Text(fname, expand=True, color=PRIMARY_TEXT_COLOR), status_text, action_button],
-            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-        )
+        if status == "done":
+            badge = ft.Icon(ft.Icons.CHECK, size=16, color="#1B7F43")
+        else:
+            badge = ft.Text(status, size=12, tooltip=info.get("error"),
+                            color=DANGER if status == "failed" else MUTED)
+        if status == "queued":
+            action = ft.IconButton(ft.Icons.CLOSE, icon_size=16, tooltip="Remove from queue",
+                                   on_click=lambda e: handle_cancel(slug, fname))
+        else:
+            action = ft.IconButton(
+                ft.Icons.DELETE_OUTLINE, icon_size=16, tooltip="Delete from collection",
+                disabled=status == "processing",
+                on_click=lambda e: page.run_task(handle_remove_file, slug, fname))
         return ft.Container(
-            content=row,
-            # bgcolor=SECONDARY_ACCENT_COLOR,
-            border=ft.Border.all(1, PRIMARY_ACCENT_COLOR),
-            border_radius=6,
-            padding=10,
-        )
+            bgcolor=WHITE, border=ft.Border.all(1, LINE), border_radius=8,
+            padding=ft.Padding.only(left=12, right=4),
+            content=ft.Row([ft.Text(fname, expand=True, size=13, color=TEXT), badge, action]))
+
     def refresh_file_list():
-        rows = []
         slug = selected_slug["value"]
-        if slug:
-            meta = load_metadata()
-            for fname, info in meta.get(slug, {}).get("files", {}).items():
-                rows.append(make_file_row(slug, fname, info))
-        file_list.controls = rows
+        files = load_metadata().get(slug, {}).get("files", {}) if slug else {}
+        file_list.controls = [make_file_row(slug, f, i) for f, i in files.items()]
         page.update()
 
     async def ingest_worker():
@@ -470,15 +382,13 @@ def main(page: ft.Page):
                     item = pending_items.get(item_id)
                     if item is None or item["status"] != "queued":
                         continue
-                    # check if collection exists in metadata, if not, remove from pending_items queued for that collection and continue
                     if item["slug"] not in load_metadata():
                         pending_items.pop(item_id, None)
                         continue
                     item["status"] = "processing"
                 slug, fname = item["slug"], item["pdf_path"].name
                 set_file_status(slug, fname, "processing")
-                refresh_file_list() 
-
+                refresh_file_list()
                 try:
                     await asyncio.to_thread(ingest_pdf, item["pdf_path"], item["coll_dir"])
                     set_file_status(slug, fname, "done")
@@ -493,181 +403,101 @@ def main(page: ft.Page):
                         pending_items.pop(item_id, None)
                     refresh_file_list()
                     refresh_collection_list()
-            except Exception as ex:
+            except Exception:
                 traceback.print_exc()
             finally:
                 ingest_queue.task_done()
 
     page.run_task(ingest_worker)
 
-    async def handle_remove_file(slug: str, fname: str):
-        with _status_lock:
-            busy = any(i["slug"] == slug and i["pdf_path"].name == fname and i["status"] in ("queued", "processing")
-                         for i in pending_items.values())
-        if busy:
-            ingest_status.value = f"'{fname}' is still in the queue, try again when it's done."
-            ingestion_warning.visible = True
-            page.update()
-            return
-        try:
-            await asyncio.to_thread(remove_file_from_collection, slug, fname)
-        except Exception as ex:
-            ingest_status.value = f"Couldn't remove '{fname}': {ex}"
-            ingestion_warning.visible = True
-            page.update()
-            return
-        ingest_status.value = ""
-        ingestion_warning.visible = False
-        refresh_file_list()
-        refresh_collection_list()
-
     async def handle_pick_files(e):
-        ingestion_warning.visible = False
+        show(ingestion_warning)
         slug = selected_slug["value"]
         if not slug:
             return
         files = await file_picker.pick_files(allow_multiple=True, allowed_extensions=["pdf"])
-        if not files:
-            return
         coll_dir = COLLECTIONS_DIR / slug
-
-        for f in files:
+        for f in files or []:
             src = Path(f.path)
             if os.path.getsize(src) > MAX_PDF_BYTES:
-                ingest_status.value = f"'{src.name}' is too large (> {MAX_PDF_BYTES / (1024*1024)} MB)"
-                ingestion_warning.visible = True
+                show(ingestion_warning, f"'{src.name}' is larger than {MAX_PDF_BYTES // (1024 * 1024)} MB")
                 continue
             with _status_lock:
-                if any(i["slug"] == slug and i["pdf_path"].name == src.name for i in pending_items.values()):
-                    ingest_status.value = f"'{src.name}' is already queued or being processed"
-                    ingestion_warning.visible = True
-                    continue
+                queued = any(i["slug"] == slug and i["pdf_path"].name == src.name
+                             for i in pending_items.values())
+            if queued:
+                show(ingestion_warning, f"'{src.name}' is already queued or being processed")
+                continue
             if file_exists_in_collection(slug, src.name):
-                #TO-DO: implement a warning for replacing an existing file in a collection on duplicate filename. Use AlertDialog or something similar to ask the user if they want to replace the existing file.
-                ingest_status.value = f"'{src.name}' already exists in the collection, the old file will be replaced."
-                ingestion_warning.visible = True
+                # TO-DO: ask before replacing
+                show(ingestion_warning, f"'{src.name}' already exists, the old file will be replaced.")
                 await asyncio.to_thread(remove_file_from_collection, slug, src.name)
             dest = coll_dir / "source_pdfs" / src.name
             await asyncio.to_thread(shutil.copy, src, dest)
             set_file_status(slug, src.name, "queued")
             item_id = uuid.uuid4().hex
             with _status_lock:
-                pending_items[item_id] = {
-                    "pdf_path": dest,
-                    "coll_dir": coll_dir,
-                    "status": "queued",
-                    "slug": slug,
-                }
+                pending_items[item_id] = {"pdf_path": dest, "coll_dir": coll_dir,
+                                          "status": "queued", "slug": slug}
             ingest_queue.put_nowait(item_id)
         refresh_file_list()
         refresh_collection_list()
 
+    # ---- Chat ----
+    question_text = ft.Text(selectable=True, color=TEXT)
+    question_bubble = ft.Row(
+        [ft.Container(question_text, bgcolor=ACCENT_SOFT, border_radius=16,
+                      padding=ft.Padding.symmetric(horizontal=16, vertical=10), width=520)],
+        alignment=ft.MainAxisAlignment.END, visible=False)
+    answer_text = ft.Text(selectable=True, size=15, color=TEXT)
+    sources_row = ft.Row(wrap=True, spacing=8, run_spacing=8)
+    status_text = ft.Text(size=12, italic=True, color=MUTED, visible=False)
 
-    add_pdf_btn = ft.Row([
-        ft.Button(
-            "Add PDFs",
-            icon=ft.Icons.UPLOAD_FILE,
-            color=SECONDARY_TEXT_COLOR,
-            style=ft.ButtonStyle(
-                    shape=ft.RoundedRectangleBorder(radius=10),
-                    bgcolor={
-                        ft.ControlState.DEFAULT: SECONDARY_ACCENT_COLOR,
-                        ft.ControlState.HOVERED: PRIMARY_ACCENT_COLOR,
-                    },
-            ),
-            on_click=handle_pick_files,
-        )
-    ],
-    alignment=ft.MainAxisAlignment.CENTER,
-    )
+    def render_sources(sources):
+        sources_row.controls = [
+            ft.Container(
+                border=ft.Border.all(1, FIELD_LINE), border_radius=20,
+                padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+                tooltip=" ".join(filter(None, [
+                    s.get("section_heading") if s.get("section_heading") != "Unknown" else None,
+                    s.get("snippet")])) or None,
+                content=ft.Text(f"({s.get('filename', 'Unknown')}, page {s.get('page_number', '?')})",
+                                size=12, color=MUTED))
+            for s in sources
+        ]
 
-    def select_collection(slug: str):
-        if generating["value"]:
-            return
-        selected_slug["value"] = slug
-        left_panel.visible = False
-        middle_panel.visible = True
-        answer_text.value = ""
-        sources_column.controls.clear()
-        ingest_status.value = ""
-        ingestion_warning.visible = False
-        collection_status.value = ""
-        collection_warning.visible = False
-        refresh_file_list()
+    def set_busy(busy):
+        generating["value"], stop_requested["value"] = busy, False
+        ask_btn.visible, stop_btn.visible = not busy, busy
+        for c in (question_field, back_btn, model_dropdown, refresh_btn):
+            c.disabled = busy
         refresh_collection_list()
-        set_file_section_title()
-
-    def handle_back(e):
-        middle_panel.visible = False
-        left_panel.visible = True
-        page.update()
-
-    # ---- Right panel: ask a question ----
-
-    async def render_sources(sources: list[dict]) -> None:
-        """Helper for rendering cards for citations"""
-        sources_column.controls.clear()
-        cards=[]
-        for i, s in enumerate(sources, start=1):
-            heading = s.get("section_heading", "")
-            heading = "" if heading in ("", "Unknown", None) else f" ({heading})"
-            card = ft.Container(
-                content=ft.Column([
-                    ft.Text(f"{i}. {s.get('filename', 'Unknown')} — "
-                            f"pg.{s.get('page_number', '?')}{heading}",
-                            weight=ft.FontWeight.W_600),
-                    ft.Text(s.get("snippet", ""), italic=True, size=13,
-                            color=PRIMARY_TEXT_COLOR),
-                ]),
-                padding=8,
-                border=ft.Border.only(left=ft.BorderSide(1, SECONDARY_ACCENT_COLOR)),
-                opacity=0,
-                animate_opacity=ft.Animation(400, ft.AnimationCurve.EASE_IN_OUT),
-            )
-            cards.append(card)
-        sources_column.controls.extend(cards)
-        page.update()                      # mount them while still invisible
-        for card in cards:                 # staggered fade-in
-            card.opacity = 1
-            page.update()
-            await asyncio.sleep(0.10)
-
 
     async def handle_ask(e):
         if generating["value"]:
             return
         slug = selected_slug["value"]
-        if not slug:
-            answer_text.value = "Select a collection first."
-            sources_column.controls.clear()
-            page.update()
-            return
-        if not question_field.value.strip():
-            answer_text.value = "Please enter a question."
-            sources_column.controls.clear()
-            page.update()
-            return
-        if not selected_model["value"]:
-            answer_text.value = "No LLM model selected"
-            sources_column.controls.clear()
+        question = (question_field.value or "").strip()
+        problem = ("Select a collection first." if not slug else
+                   "Please enter a question." if not question else
+                   "No LLM model selected." if not selected_model["value"] else None)
+        if problem:
+            clear_chat()
+            answer_text.value = problem
             page.update()
             return
 
-        question = question_field.value.strip()
-        coll_dir = COLLECTIONS_DIR / slug
-        model = selected_model["value"]
-
+        clear_chat()
+        question_text.value, question_bubble.visible = question, True
+        question_field.value = ""
         set_busy(True)
-        answer_text.value = ""
-        sources_column.controls.clear()
-        set_status(STATUS_SEARCHING)
+        show(status_text, "Searching your documents...")
 
-        stream = query_collection(question, coll_dir, model=model, k=8)
-
+        answer, last_flush, sources, stopped, stream = "", 0.0, [], False, None
         done = object()
-        answer, last_flush, sources, stopped = "", 0.0, [], False
-        first_token = True
         try:
+            stream = query_collection(question, COLLECTIONS_DIR / slug,
+                                      model=selected_model["value"], k=8)
             while True:
                 event = await asyncio.to_thread(next, stream, done)
                 if event is done:
@@ -676,197 +506,103 @@ def main(page: ft.Page):
                     stopped = True
                     break
                 if event["type"] == "token":
-                    if first_token:
-                        first_token = False
-                        status_text.value = STATUS_WRITING
+                    status_text.value = "Formulating an answer..."
                     answer += event["text"]
                     now = time.monotonic()
-                    if now - last_flush >= 0.01:     # ~20 UI updates/sec max
-                        answer_text.value = answer + " ▌"
+                    if now - last_flush >= 0.05:
+                        answer_text.value, last_flush = answer + " ▌", now
                         page.update()
-                        last_flush = now
                 else:
                     sources = event["sources"]
             if stopped:
                 answer_text.value = (answer.strip() + "\n\n[Answer generation has been stopped]").strip()
             else:
                 answer_text.value = answer.strip() or "The model returned an empty response."
-                set_status(STATUS_CITATIONS)
-                await render_sources(sources)            # only after the answer is complete
+                render_sources(sources)
         except Exception as ex:
             answer_text.value = (answer + "\n\n" if answer else "") + f"Something went wrong: {ex}"
         finally:
-            stream.close()
+            if stream:
+                stream.close()
             set_busy(False)
-            set_status(None)
+            show(status_text)
 
-    question_field = ft.TextField(label="Ask about this collection...", expand=True, border_color=SECONDARY_TEXT_COLOR, label_style=ft.TextStyle(size=14, color=SECONDARY_TEXT_COLOR), on_submit=handle_ask)
-    answer_text = ft.Text(selectable=True, size=15)
-    sources_column = ft.Column(spacing=8)
-    generating = {"value": False}
-    stop_requested = {"value": False}
-
-    ask_btn = ft.Button(
-        content=ft.Text(
-            "Send",
-            size=16,
-            color=SECONDARY_TEXT_COLOR,
-        ),
-        style=ft.ButtonStyle(
-            shape=ft.RoundedRectangleBorder(radius=10)
-        ),
-        tooltip="Ask question",
-        bgcolor=SECONDARY_ACCENT_COLOR,
-        on_click=handle_ask,
-    )
-    stop_btn = ft.IconButton(
-        icon=ft.Icons.STOP,
-        icon_size=16,
-        width=32,
-        height=32,
-        icon_color=ALERT_ACCENT_COLOR,
-        tooltip="Stop generating",
-        bgcolor=SECONDARY_ACCENT_COLOR,
-        style=ft.ButtonStyle(
-            side=ft.BorderSide(width=1, color=ALERT_ACCENT_COLOR),
-        ),
-        visible=False,
-        on_click=lambda e: stop_requested.update(value=True),
-    )
-    back_btn = ft.IconButton(icon=ft.Icons.ARROW_BACK,
-                            tooltip="Back to collections panel",
-                            icon_color=SECONDARY_ACCENT_COLOR,
-                            on_click=handle_back)
-    
-    STATUS_SEARCHING = "Searching your documents..."
-    STATUS_WRITING = "Formulating an answer..."
-    STATUS_CITATIONS = "Putting together citations..."
-
-    status_text = ft.Text(
-        "",
-        size=12,
-        italic=True,
-        color=SECONDARY_TEXT_COLOR,
-    )
-
-    status_pill = ft.Container(
-        content=status_text,
-        padding=ft.Padding.symmetric(horizontal=12, vertical=4),
-        border_radius=20,
-        bgcolor=SECONDARY_BG_COLOR,
-        visible=False
-    )
-
-    def set_status(message: str | None) -> None:
-        status_text.value = message or ""
-        status_pill.visible = bool(message)
-        page.update()
-    
-    file_section_title = ft.Text("Files", size=16, overflow=ft.TextOverflow.ELLIPSIS, max_lines=1, color=PRIMARY_TEXT_COLOR)
-    chat_section_title = ft.Text("Chat", weight=ft.FontWeight.BOLD, size=16, overflow=ft.TextOverflow.ELLIPSIS, max_lines=1, color=SECONDARY_TEXT_COLOR)
-    footer_selected_coll = ft.Text("Collection: Not selected", size=12, overflow=ft.TextOverflow.ELLIPSIS, max_lines=1, color=PRIMARY_TEXT_COLOR)
-
-    def set_file_section_title():
-        slug = selected_slug["value"]
-        if slug:
-            meta = load_metadata()
-            name = meta[slug]["name"]
-            file_section_title.value = f"Files for {name}"
-            chat_section_title.value = f"Chat: {name}"
-            footer_selected_coll.value = f"Collection: {name}"
-        else:
-            file_section_title.value = "Files"
-            chat_section_title.value = "Chat"
-            footer_selected_coll.value = "Collection: Not selected"
-        page.update()
-
-     # ---- Footer ----   
-    footer_panel = ft.Container(
-        bgcolor=PRIMARY_BG_COLOR,
-        padding=ft.Padding.symmetric(horizontal=24, vertical=12),
-        border=ft.Border.only(top=ft.BorderSide(1, SECONDARY_ACCENT_COLOR)),
-        content=ft.Row(
-                [model_row, footer_selected_coll],
-                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-        )
-    )
+    # ---- Controls ----
+    name_field = ft.TextField(label="Collection name", on_submit=handle_create, filled=True,
+                              fill_color=WHITE, border_color=FIELD_LINE, border_radius=8)
+    question_field = ft.TextField(hint_text="Ask about this collection…", expand=True,
+                                  on_submit=handle_ask, border_color=FIELD_LINE, border_radius=8)
+    ask_btn = ft.Button("Send", style=primary, height=48, on_click=handle_ask)
+    stop_btn = ft.Button("Stop", icon=ft.Icons.STOP, height=48, visible=False,
+                         style=ft.ButtonStyle(color=DANGER, shape=rounded),
+                         on_click=lambda e: stop_requested.update(value=True))
+    back_btn = ft.IconButton(ft.Icons.ARROW_BACK, tooltip="Back to collections",
+                             on_click=handle_back)
+    files_title = heading("Files", 16)
+    files_title.expand = True
+    chat_title = heading("Chat", 14)
+    footer_collection = ft.Text("Collection: Not selected", size=13, color=MUTED)
 
     # ---- Layout ----
+    collections_view = ft.Column([
+        heading("New collection"),
+        name_field,
+        ft.Button("Create collection", style=primary, height=44, on_click=handle_create),
+        ft.Container(heading("Your collections", 13, MUTED), padding=ft.Padding.only(top=12)),
+        collection_list,
+        collection_warning,
+    ], spacing=16, expand=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+
+    files_view = ft.Column([
+        ft.Row([back_btn, files_title]),
+        ft.Button("Add PDFs", icon=ft.Icons.UPLOAD_FILE, style=primary, height=44,
+                  on_click=handle_pick_files),
+        ingestion_warning,
+        file_list,
+    ], spacing=16, expand=True, visible=False,
+        horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+
     left_panel = ft.Container(
-        width=240,
-        bgcolor=PRIMARY_BG_COLOR,
-        padding=12,
-        border=ft.Border.only(right=ft.BorderSide(1, SECONDARY_ACCENT_COLOR)),
-        content=ft.Column([
-            ft.Column(
-                controls=[
-                    ft.Text("New Collection", size=16, color=PRIMARY_ACCENT_COLOR),
-                    new_collection_field,
-                    create_coll_btn,
-                ],
-                width=220,
-                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-            ),
-            ft.Divider(),
-            ft.Text("Your Collections", size=16, color=PRIMARY_TEXT_COLOR),
-            collection_list,
-            collection_warning,
-        ], expand=True),
-    )
+        width=300, bgcolor=PANEL, padding=24,
+        border=ft.Border.only(right=ft.BorderSide(1, LINE)),
+        content=ft.Column([collections_view, files_view], expand=True,
+                          horizontal_alignment=ft.CrossAxisAlignment.STRETCH))
 
-    middle_panel = ft.Container(
-        width=240,
-        visible=False,
-        bgcolor=TERTIARY_BG_COLOR,
-        padding=12,
-        border=ft.Border.only(right=ft.BorderSide(1, SECONDARY_ACCENT_COLOR)),
-        content=ft.Column([
-            ft.Row([
-            back_btn,
-            file_section_title
-            ]),
-            add_pdf_btn, #TO-DO Expand the button to fit width
-            ingestion_warning,
-            ft.Divider(),
-            file_list,
-        ], expand=True),
-    )
+    def centered(content, **kwargs):
+        """Keep chat content in a 760px column."""
+        return ft.Row([ft.Container(content, width=760, **kwargs)],
+                      alignment=ft.MainAxisAlignment.CENTER)
 
-    right_panel = ft.Container(
-        expand=True,
-        bgcolor=SECONDARY_BG_COLOR,
-        padding=12,
-        content=ft.Column([
-            ft.Container(
-                content=chat_section_title, #TO-DO: Make it stretch and fit the right panel
-                border=ft.Border.only(bottom=ft.BorderSide(1, SECONDARY_ACCENT_COLOR)),
-            ),
-            ft.Row(
-                [ft.Text("Answer", size=14, color=PRIMARY_TEXT_COLOR), status_pill],
-                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,       
-            ),
-            answer_text,
-            ft.Divider(),
-            ft.Text("Sources", size=14, color=PRIMARY_TEXT_COLOR),
-            sources_column,
-            ft.Row(
-                height=42,
-                vertical_alignment=ft.CrossAxisAlignment.STRETCH,
-                controls=[question_field, ask_btn, stop_btn]),
-        ], scroll=ft.ScrollMode.AUTO, expand=True),
-    )
-    page.padding = 0
-    page.add(
-        ft.Column(
-            [
-                ft.Row([left_panel, middle_panel, right_panel], expand=True, spacing=0),
-                footer_panel
-            ],
-            expand=True,
-            spacing=0,
-        )
-    )
+    messages = ft.Column(
+        [centered(ft.Column([question_bubble, status_text, answer_text, sources_row],
+                            spacing=20, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+                  padding=24)],
+        expand=True, scroll=ft.ScrollMode.AUTO, auto_scroll=True)
+
+    main_panel = ft.Container(expand=True, content=ft.Column([
+        ft.Container(chat_title, padding=ft.Padding.symmetric(horizontal=24, vertical=16),
+                     border=ft.Border.only(bottom=ft.BorderSide(1, LINE))),
+        messages,
+        centered(ft.Row([question_field, ask_btn, stop_btn]),
+                 padding=ft.Padding.only(left=24, right=24, top=16, bottom=24)),
+    ], spacing=0, horizontal_alignment=ft.CrossAxisAlignment.STRETCH))
+
+    footer = ft.Container(
+        bgcolor=PANEL, padding=ft.Padding.symmetric(horizontal=24, vertical=8),
+        border=ft.Border.only(top=ft.BorderSide(1, LINE)),
+        content=ft.Row([
+            ft.Row([ft.Text("Model", color=TEXT, weight=ft.FontWeight.W_500),
+                    model_dropdown, refresh_btn, model_info, model_warning]),
+            footer_collection,
+        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN))
+
+    page.add(ft.Column([
+        ft.Row([left_panel, main_panel], expand=True, spacing=0,
+               vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+        footer,
+    ], expand=True, spacing=0))
     refresh_collection_list()
-    
+
+
 reconcile_on_startup()
 ft.run(main)

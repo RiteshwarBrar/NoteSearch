@@ -21,6 +21,7 @@ improvements.txt
 #test files
 test_generation.py
 test_chunks.py
+ui_section.py
 
 # Env vars / secrets (if you add an OpenAI key or similar later)
 .env
